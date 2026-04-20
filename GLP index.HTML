@@ -1,0 +1,1269 @@
+import { useState, useCallback } from "react";
+
+// ─── Utility ──────────────────────────────────────────────────────────────────
+const simHash = (obj) => {
+  let h = 0;
+  const s = JSON.stringify(obj);
+  for (let i = 0; i < s.length; i++) h = (Math.imul(31, h) + s.charCodeAt(i)) | 0;
+  return Math.abs(h).toString(16).padStart(8, "0") + s.length.toString(16);
+};
+const now = () => new Date().toISOString().replace("T", " ").substring(0, 19) + " UTC";
+const uid = () => Math.random().toString(36).substring(2, 8).toUpperCase();
+const fmt = (v, d = 4) => (typeof v === "number" ? v.toFixed(d) : v);
+
+// ─── Users ─────────────────────────────────────────────────────────────────────
+const INITIAL_USERS = {
+  analyst1:  { id: "u1", name: "Sara Ahmed",    role: "ANALYST",  pass: "analyst123", active: true, created: "2025-01-01" },
+  reviewer1: { id: "u2", name: "Omar Khalil",   role: "REVIEWER", pass: "review123",  active: true, created: "2025-01-01" },
+  qa1:       { id: "u3", name: "Rania Mansour", role: "QA",       pass: "qa123456",   active: true, created: "2025-01-01" },
+  admin1:    { id: "u4", name: "Admin User",    role: "ADMIN",    pass: "admin123",   active: true, created: "2025-01-01" },
+};
+
+// ─── GLP Calculation Engine ───────────────────────────────────────────────────
+function calcLinearity(pts, model = "LINEAR") {
+  const w = pts.map(p => model === "W1" ? 1 / p.conc : model === "W2" ? 1 / (p.conc ** 2) : 1);
+  const sw = w.reduce((a, b) => a + b, 0);
+  const swx = pts.reduce((s, p, i) => s + w[i] * p.conc, 0);
+  const swy = pts.reduce((s, p, i) => s + w[i] * p.area, 0);
+  const swxy = pts.reduce((s, p, i) => s + w[i] * p.conc * p.area, 0);
+  const swx2 = pts.reduce((s, p, i) => s + w[i] * p.conc ** 2, 0);
+  const slope = (sw * swxy - swx * swy) / (sw * swx2 - swx ** 2);
+  const intercept = (swy - slope * swx) / sw;
+  const pred = pts.map(p => slope * p.conc + intercept);
+  const resid = pts.map((p, i) => p.area - pred[i]);
+  const meanY = pts.reduce((s, p) => s + p.area, 0) / pts.length;
+  const ssTot = pts.reduce((s, p) => s + (p.area - meanY) ** 2, 0);
+  const ssRes = resid.reduce((s, r) => s + r ** 2, 0);
+  const r2 = 1 - ssRes / ssTot;
+  const backCalc = pts.map(p => {
+    const calc = (p.area - intercept) / slope;
+    return { nominal: p.conc, calculated: +calc.toFixed(4), bias: +(((calc - p.conc) / p.conc) * 100).toFixed(2) };
+  });
+  return { slope: +slope.toFixed(6), intercept: +intercept.toFixed(6), r2: +r2.toFixed(6), model, backCalc, residuals: resid.map(r => +r.toFixed(2)) };
+}
+function calcPrecision(groups) {
+  return groups.map(g => {
+    const mean = g.values.reduce((a, b) => a + b, 0) / g.values.length;
+    const sd = Math.sqrt(g.values.reduce((s, v) => s + (v - mean) ** 2, 0) / (g.values.length - 1));
+    return { level: g.level, n: g.values.length, mean: +mean.toFixed(4), sd: +sd.toFixed(4), rsd: +(sd / mean * 100).toFixed(2) };
+  });
+}
+function calcAccuracy(groups) {
+  return groups.map(g => {
+    const rec = g.measured.map(m => (m / g.nominal) * 100);
+    const mean = rec.reduce((a, b) => a + b, 0) / rec.length;
+    const sd = Math.sqrt(rec.reduce((s, r) => s + (r - mean) ** 2, 0) / (rec.length - 1));
+    return { level: g.level, nominal: g.nominal, meanRecovery: +mean.toFixed(2), sd: +sd.toFixed(2), rsd: +(sd / mean * 100).toFixed(2) };
+  });
+}
+function calcLOD_LOQ(slope, sdBlank) { return { lod: +(3.3 * sdBlank / slope).toFixed(4), loq: +(10 * sdBlank / slope).toFixed(4) }; }
+function calcSS(injections) {
+  const areas = injections.map(i => i.area);
+  const mean = areas.reduce((a, b) => a + b, 0) / areas.length;
+  const sd = Math.sqrt(areas.reduce((s, a) => s + (a - mean) ** 2, 0) / (areas.length - 1));
+  const rsd = sd / mean * 100;
+  const tf = injections.map(i => i.tf || 1.0);
+  const meanTF = tf.reduce((a, b) => a + b, 0) / tf.length;
+  const res = injections[0]?.resolution || 0;
+  const plates = injections[0]?.plates || 0;
+  return { mean: +mean.toFixed(2), sd: +sd.toFixed(2), rsd: +rsd.toFixed(2), meanTF: +meanTF.toFixed(2), resolution: +res.toFixed(2), plates: +plates.toFixed(0) };
+}
+function calcStability(timepoints, nominal) {
+  return timepoints.map(tp => {
+    const mean = tp.values.reduce((a, b) => a + b, 0) / tp.values.length;
+    const sd = tp.values.length > 1 ? Math.sqrt(tp.values.reduce((s, v) => s + (v - mean) ** 2, 0) / (tp.values.length - 1)) : 0;
+    const rsd = sd / mean * 100;
+    const recovery = (mean / nominal) * 100;
+    const bias = ((mean - nominal) / nominal) * 100;
+    return { timepoint: tp.timepoint, condition: tp.condition, n: tp.values.length, mean: +mean.toFixed(4), sd: +sd.toFixed(4), rsd: +rsd.toFixed(2), recovery: +recovery.toFixed(2), bias: +bias.toFixed(2) };
+  });
+}
+function checkAcc(type, result, criteria) {
+  if (type === "LINEARITY") { const r2ok = result.r2 >= criteria.r2Min; const biasOk = result.backCalc.every(p => Math.abs(p.bias) <= criteria.biasMax); return { pass: r2ok && biasOk }; }
+  if (type === "PRECISION") return { pass: result.every(r => r.rsd <= criteria.rsdMax) };
+  if (type === "ACCURACY") return { pass: result.every(r => r.meanRecovery >= criteria.recMin && r.meanRecovery <= criteria.recMax) };
+  if (type === "SS") return { pass: result.rsd <= criteria.rsdMax && result.meanTF >= criteria.tfMin && result.meanTF <= criteria.tfMax };
+  if (type === "STABILITY") return { pass: result.every(r => Math.abs(r.bias) <= criteria.biasMax && r.rsd <= criteria.rsdMax) };
+  return { pass: true };
+}
+
+// ─── Nitrosamine Calculation Engine (NitroQC) ─────────────────────────────────
+const NITROSAMINES_DB = [
+  { id: "ndma",   abbr: "NDMA",   name: "N-Nitrosodimethylamine",         ai: 96,    cas: "62-75-9"    },
+  { id: "ndea",   abbr: "NDEA",   name: "N-Nitrosodiethylamine",          ai: 26.5,  cas: "55-18-5"    },
+  { id: "ndipa",  abbr: "NDIPA",  name: "N-Nitrosodiisopropylamine",      ai: 26.5,  cas: "601-77-4"   },
+  { id: "ndba",   abbr: "NDBA",   name: "N-Nitrosodibutylamine",          ai: 96,    cas: "924-16-3"   },
+  { id: "nmba",   abbr: "NMBA",   name: "N-Nitrosomethylbutylamine",      ai: 96,    cas: "7068-83-9"  },
+  { id: "nmor",   abbr: "NMOR",   name: "N-Nitrosomorpholine",            ai: 16,    cas: "59-89-2"    },
+  { id: "nnv",    abbr: "NNV",    name: "N-Nitroso-N-methylvaleramide",   ai: 100,   cas: "10589-74-9" },
+  { id: "npyr",   abbr: "NPYR",   name: "N-Nitrosopyrrolidine",           ai: 100,   cas: "930-55-2"   },
+  { id: "ndela",  abbr: "NDELA",  name: "N-Nitrosodiethanolamine",        ai: 26.5,  cas: "1116-54-7"  },
+  { id: "neipa",  abbr: "EIPNA",  name: "N-Ethyl-N-isopropylnitrosamine", ai: 26.5,  cas: "16339-04-1" },
+  { id: "custom", abbr: "Custom", name: "Custom / NDSRI",                 ai: null,  cas: ""           },
+];
+const CPCA_DB = [
+  { cat: 1, ai: 18,   desc: "Cat. 1 — High carcinogenic potency (18 ng/day)" },
+  { cat: 2, ai: 100,  desc: "Cat. 2 — Comparable to NDMA/NNK (100 ng/day)"  },
+  { cat: 3, ai: 400,  desc: "Cat. 3 — Moderate; weakly deactivating (400 ng/day)" },
+  { cat: 4, ai: 1500, desc: "Cat. 4 — Low potency; steric disfavour (1500 ng/day)" },
+  { cat: 5, ai: 1500, desc: "Cat. 5 — No α-hydroxylation pathway (1500 ng/day)"    },
+];
+
+function nitroCalcLimits(ai, mdd) {
+  if (!ai || !mdd) return {};
+  const limit = ai / mdd;
+  return {
+    limit,
+    loqR: limit,
+    loqS: limit * 0.30,
+    loqO: limit * 0.10,
+    lod:  (limit * 0.30) / 3.3,
+  };
+}
+
+function nitroLinReg(pts) {
+  const n = pts.length;
+  if (n < 2) return null;
+  let sx = 0, sy = 0, sxy = 0, sx2 = 0;
+  pts.forEach(({ x, y }) => { sx += x; sy += y; sxy += x * y; sx2 += x * x; });
+  const slope = (n * sxy - sx * sy) / (n * sx2 - sx * sx);
+  const intcpt = (sy - slope * sx) / n;
+  const yMean = sy / n;
+  let ssRes = 0, ssTot = 0;
+  pts.forEach(({ x, y }) => { ssRes += (y - (slope * x + intcpt)) ** 2; ssTot += (y - yMean) ** 2; });
+  return { slope, intcpt, r2: ssTot > 0 ? 1 - ssRes / ssTot : 1 };
+}
+
+function nitroCalcRSD(vals) {
+  const v = vals.filter(x => x !== "" && !isNaN(+x)).map(Number);
+  if (v.length < 2) return null;
+  const m = v.reduce((a, b) => a + b, 0) / v.length;
+  return (Math.sqrt(v.reduce((s, x) => s + (x - m) ** 2, 0) / (v.length - 1)) / m) * 100;
+}
+
+function nitroCalcMean(vals) {
+  const v = vals.filter(x => x !== "" && !isNaN(+x)).map(Number);
+  return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null;
+}
+
+// ─── Sample Data ──────────────────────────────────────────────────────────────
+const SAMPLE_LIN = [
+  { conc: 1,  area: 1200 }, { conc: 1,  area: 1185 }, { conc: 1,  area: 1210 },
+  { conc: 2,  area: 2390 }, { conc: 2,  area: 2410 }, { conc: 2,  area: 2400 },
+  { conc: 5,  area: 5980 }, { conc: 5,  area: 6020 }, { conc: 5,  area: 6000 },
+  { conc: 10, area: 11950 },{ conc: 10, area: 12050 },{ conc: 10, area: 12000 },
+  { conc: 20, area: 23900 },{ conc: 20, area: 24100 },{ conc: 20, area: 24000 },
+];
+
+// ─── Theme ────────────────────────────────────────────────────────────────────
+const C = {
+  bg: "#0f1117", card: "#1a1d27", border: "#2a2d3e", accent: "#4f8ef7",
+  green: "#22c55e", red: "#ef4444", yellow: "#f59e0b", purple: "#a78bfa",
+  text: "#e2e8f0", muted: "#64748b", header: "#0d1523", orange: "#fb923c",
+  teal: "#2dd4bf", cyan: "#22d3ee",
+};
+const btn = (color = C.accent, sm = false) => ({
+  background: color, color: "#fff", border: "none", borderRadius: 6,
+  padding: sm ? "4px 10px" : "8px 18px", cursor: "pointer", fontSize: sm ? 12 : 13, fontWeight: 600,
+});
+const card = (ex = {}) => ({ background: C.card, border: `1px solid ${C.border}`, borderRadius: 10, padding: 20, marginBottom: 16, ...ex });
+const badge = (color) => ({ background: color + "22", color, border: `1px solid ${color}44`, borderRadius: 20, padding: "2px 10px", fontSize: 11, fontWeight: 700, display: "inline-block" });
+const inp = { background: C.bg, border: `1px solid ${C.border}`, borderRadius: 6, padding: "7px 10px", color: C.text, fontSize: 13, width: "100%", boxSizing: "border-box" };
+const sel = { ...inp, cursor: "pointer", appearance: "none" };
+const lbl = { fontSize: 10, color: C.muted, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.08em", marginBottom: 4, display: "block" };
+const tabBtn = (active) => ({ ...btn(active ? C.accent : C.border, true), color: active ? "#fff" : C.muted, marginRight: 4, marginBottom: 8 });
+const th = { padding: "7px 10px", textAlign: "left", color: C.muted, fontWeight: 700, fontSize: 11, borderBottom: `1px solid ${C.border}`, whiteSpace: "nowrap", textTransform: "uppercase" };
+const td2 = (ex = {}) => ({ padding: "6px 10px", fontSize: 12, color: C.text, ...ex });
+
+// ─── Charts ────────────────────────────────────────────────────────────────────
+function BarChart({ data, color = C.accent, label = "" }) {
+  if (!data || !data.length) return null;
+  const W = 340, H = 100, P = 30, barW = Math.min(30, (W - P * 2) / data.length - 4);
+  const maxV = Math.max(...data.map(d => d.value), 0.01);
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", background: C.bg, borderRadius: 8 }}>
+      <line x1={P} y1={H - P} x2={W - 10} y2={H - P} stroke={C.border} strokeWidth={1} />
+      {data.map((d, i) => {
+        const bh = ((d.value / maxV) * (H - P - 10));
+        const x = P + i * ((W - P * 2) / data.length) + ((W - P * 2) / data.length - barW) / 2;
+        const y = H - P - bh;
+        return (<g key={i}><rect x={x} y={y} width={barW} height={bh} rx={3} fill={color} opacity={0.8} /><text x={x + barW / 2} y={H - P + 12} fill={C.muted} fontSize={7} textAnchor="middle">{d.label}</text><text x={x + barW / 2} y={y - 3} fill={color} fontSize={7} textAnchor="middle">{d.value}</text></g>);
+      })}
+      <text x={P} y={12} fill={C.muted} fontSize={7}>{label}</text>
+    </svg>
+  );
+}
+
+function LinChart({ pts, slope, intercept }) {
+  if (!pts || !pts.length) return null;
+  const mX = Math.max(...pts.map(p => p.conc)) * 1.1, mY = Math.max(...pts.map(p => p.area)) * 1.1;
+  const W = 420, H = 180, P = 38;
+  const sx = x => P + (x / mX) * (W - P * 2), sy = y => H - P - (y / mY) * (H - P * 2);
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", background: C.bg, borderRadius: 8, marginTop: 10 }}>
+      <line x1={P} y1={H - P} x2={W - P} y2={H - P} stroke={C.border} strokeWidth={1} />
+      <line x1={P} y1={P} x2={P} y2={H - P} stroke={C.border} strokeWidth={1} />
+      {[0.25, 0.5, 0.75, 1].map(t => (<text key={t} x={sx(mX * t)} y={H - P + 13} fill={C.muted} fontSize={8} textAnchor="middle">{(mX * t).toFixed(0)}</text>))}
+      <line x1={sx(0)} y1={sy(intercept)} x2={sx(mX)} y2={sy(slope * mX + intercept)} stroke={C.accent} strokeWidth={1.5} strokeDasharray="4 2" />
+      {pts.map((p, i) => <circle key={i} cx={sx(p.conc)} cy={sy(p.area)} r={3} fill={C.green} opacity={0.85} />)}
+      <text x={P + 4} y={P + 10} fill={C.muted} fontSize={7}>Area</text>
+      <text x={W / 2} y={H - 3} fill={C.muted} fontSize={7} textAnchor="middle">Concentration</text>
+    </svg>
+  );
+}
+
+function NitroLinChart({ pts, slope, intcpt }) {
+  if (!pts || pts.length < 2) return null;
+  const mX = Math.max(...pts.map(p => p.x)) * 1.1;
+  const mY = Math.max(...pts.map(p => p.y)) * 1.1;
+  const W = 420, H = 160, P = 40;
+  const sx = x => P + (x / mX) * (W - P * 2);
+  const sy = y => H - P - (y / mY) * (H - P * 2);
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: "100%", background: C.bg, borderRadius: 8, marginTop: 12 }}>
+      <line x1={P} y1={H - P} x2={W - P} y2={H - P} stroke={C.border} strokeWidth={1} />
+      <line x1={P} y1={P / 2} x2={P} y2={H - P} stroke={C.border} strokeWidth={1} />
+      {[0.25, 0.5, 0.75, 1].map(t => (
+        <g key={t}>
+          <line x1={sx(mX * t)} y1={H - P} x2={sx(mX * t)} y2={P / 2} stroke={C.border} strokeWidth={0.5} strokeDasharray="3 3" />
+          <text x={sx(mX * t)} y={H - P + 13} fill={C.muted} fontSize={8} textAnchor="middle">{(mX * t).toFixed(3)}</text>
+        </g>
+      ))}
+      <line x1={sx(0)} y1={sy(intcpt)} x2={sx(mX)} y2={sy(slope * mX + intcpt)} stroke={C.teal} strokeWidth={1.5} strokeDasharray="5 3" />
+      {pts.map((p, i) => <circle key={i} cx={sx(p.x)} cy={sy(p.y)} r={3.5} fill={C.green} opacity={0.9} />)}
+      <text x={P + 4} y={P / 2 + 6} fill={C.muted} fontSize={7}>Response</text>
+      <text x={W / 2} y={H - 2} fill={C.muted} fontSize={7} textAnchor="middle">Concentration (ppb)</text>
+    </svg>
+  );
+}
+
+function Sparkline({ values, color = C.accent }) {
+  if (!values || values.length < 2) return null;
+  const W = 100, H = 30, pad = 4;
+  const min = Math.min(...values), max = Math.max(...values);
+  const range = max - min || 1;
+  const pts = values.map((v, i) => {
+    const x = pad + (i / (values.length - 1)) * (W - pad * 2);
+    const y = H - pad - ((v - min) / range) * (H - pad * 2);
+    return `${x},${y}`;
+  }).join(" ");
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} style={{ width: 100, height: 30 }}>
+      <polyline points={pts} fill="none" stroke={color} strokeWidth={1.5} strokeLinejoin="round" strokeLinecap="round" />
+      <circle cx={pts.split(" ").at(-1).split(",")[0]} cy={pts.split(" ").at(-1).split(",")[1]} r={2.5} fill={color} />
+    </svg>
+  );
+}
+
+// ─── Signature Modal ───────────────────────────────────────────────────────────
+function SigModal({ modal, user, onClose, onSign }) {
+  const [pass, setPass] = useState(""), [meaning, setMeaning] = useState("APPROVED"), [reason, setReason] = useState("");
+  const [e, setE] = useState("");
+  const sign = (usersDb) => {
+    const u = Object.values(usersDb).find(x => x.id === user.id);
+    if (!u || pass !== u.pass) { setE("Incorrect password. Signature rejected."); return; }
+    onSign(meaning, reason);
+  };
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "#0009", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 1000 }}>
+      <div style={{ ...card({ marginBottom: 0 }), width: 380, boxShadow: "0 16px 60px #000a" }}>
+        <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 4 }}>✍️ Electronic Signature</div>
+        <div style={{ fontSize: 12, color: C.muted, marginBottom: 14 }}>21 CFR Part 11 — Password re-authentication required</div>
+        <div style={{ background: C.bg, borderRadius: 6, padding: "10px 12px", marginBottom: 14, fontSize: 12 }}>
+          <div style={{ color: C.muted }}>Signing as: <b style={{ color: C.text }}>{user.name}</b> ({user.role})</div>
+          <div style={{ color: C.muted, marginTop: 2 }}>Record: <b style={{ color: C.text }}>{modal.entity} — {modal.record}</b></div>
+          <div style={{ color: C.muted, marginTop: 2 }}>Time: <b style={{ color: C.text, fontFamily: "monospace" }}>{now()}</b></div>
+        </div>
+        <div style={{ marginBottom: 10 }}>
+          <div style={{ fontSize: 11, color: C.muted, marginBottom: 4 }}>SIGNATURE MEANING</div>
+          <select value={meaning} onChange={e => setMeaning(e.target.value)} style={{ ...inp }}><option value="PERFORMED">Performed</option><option value="REVIEWED">Reviewed</option><option value="APPROVED">Approved (Final)</option></select>
+        </div>
+        <div style={{ marginBottom: 10 }}><div style={{ fontSize: 11, color: C.muted, marginBottom: 4 }}>REASON (optional)</div><input value={reason} onChange={e => setReason(e.target.value)} style={{ ...inp }} /></div>
+        <div style={{ marginBottom: 14 }}>
+          <div style={{ fontSize: 11, color: C.muted, marginBottom: 4 }}>PASSWORD *</div>
+          <input type="password" value={pass} onChange={e => { setPass(e.target.value); setE(""); }} style={{ ...inp, border: `1px solid ${e ? C.red : C.border}` }} />
+          {e && <div style={{ color: C.red, fontSize: 11, marginTop: 4 }}>{e}</div>}
+        </div>
+        <div style={{ display: "flex", gap: 8 }}>
+          <button style={btn(C.green)} onClick={() => sign(modal.usersDb)}>Sign & Submit</button>
+          <button style={btn(C.muted)} onClick={onClose}>Cancel</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── NitroQC Module ────────────────────────────────────────────────────────────
+function NitroQCModule({ user, addAudit }) {
+  const [nitroTab, setNitroTab] = useState("setup");
+  const [prod, setProd] = useState({ name: "", batch: "", mdd: "", form: "tablet", strength: "", analyst: user?.name || "", date: new Date().toISOString().split("T")[0], company: "", protocol: "VAL-NIT-001", method: "LC-MS/MS (MRM)" });
+  const P = k => e => setProd({ ...prod, [k]: e.target.value });
+  const [nitList, setNitList] = useState([]);
+  const [adding, setAdding] = useState({ dbId: "ndma", custName: "", custAI: "", cpca: 2, aiSrc: "db", detected: "" });
+
+  const LIN_LEVELS = [30, 50, 80, 100, 120, 150];
+  const [linD, setLinD] = useState(LIN_LEVELS.map(p => ({ pct: p, resp: "" })));
+  const [accD, setAccD] = useState(() => { let id = 0; return ["LOQ", "50%", "100%", "150%"].flatMap(lv => Array(3).fill(null).map(() => ({ id: id++, lv, spiked: "", found: "" }))); });
+  const [precD, setPrecD] = useState(Array(6).fill(null).map((_, i) => ({ id: i, v: "" })));
+  const [sysD, setSysD] = useState(Array(5).fill(null).map((_, i) => ({ id: i, area: "", rt: "" })));
+  const [lodSN, setLodSN] = useState("");
+  const [loqSN, setLoqSN] = useState("");
+
+  const mdd = parseFloat(prod.mdd) || 0;
+
+  function addNit() {
+    let ai, name;
+    if (adding.dbId !== "custom") {
+      const db = NITROSAMINES_DB.find(n => n.id === adding.dbId);
+      ai = db.ai; name = `${db.abbr} — ${db.name}`;
+    } else {
+      name = adding.custName || "Custom / NDSRI";
+      if (adding.aiSrc === "cpca") ai = CPCA_DB.find(c => c.cat === parseInt(adding.cpca))?.ai;
+      else if (adding.aiSrc === "manual") ai = parseFloat(adding.custAI) || null;
+      else if (adding.aiSrc === "eat_neg") ai = 1500;
+      else ai = null;
+    }
+    if (!ai && adding.aiSrc !== "tgr_neg") return;
+    const newNit = { id: Date.now(), name, ai, detected: adding.detected };
+    setNitList([...nitList, newNit]);
+    addAudit({ action: "CREATE", entity: "NitroQC Compound", record: `NIT-${uid()}`, field: "compound", newValue: `${name} — AI: ${ai} ng/day` });
+    setAdding({ dbId: "ndma", custName: "", custAI: "", cpca: 2, aiSrc: "db", detected: "" });
+  }
+
+  // Derived calculations
+  const calcList = nitList.map(n => {
+    if (!n.ai) return { ...n, noAI: true, status: "ICH Q3A/B applies" };
+    const limits = mdd ? nitroCalcLimits(n.ai, mdd) : {};
+    const det = parseFloat(n.detected) || null;
+    const pctAI = det && limits.limit ? (det / limits.limit) * 100 : null;
+    const status = !det ? "Not tested" : pctAI <= 10 ? "< 10% AI — Negligible" : pctAI <= 100 ? "≤ AI Limit — Compliant" : "⚠ EXCEEDS AI Limit";
+    return { ...n, ...limits, det, pctAI, status };
+  });
+
+  const firstLimit = calcList[0]?.limit;
+
+  const linPts = linD.filter(d => d.resp !== "").map(d => ({ x: firstLimit ? firstLimit * d.pct / 100 : d.pct / 100, y: parseFloat(d.resp) })).filter(p => !isNaN(p.y) && p.x > 0);
+  const linRes = linPts.length >= 2 ? nitroLinReg(linPts) : null;
+
+  const accRes = accD.map(r => { const s = parseFloat(r.spiked), f = parseFloat(r.found); return { ...r, rec: !isNaN(s) && !isNaN(f) && s > 0 ? (f / s) * 100 : null }; });
+  const accGrp = ["LOQ", "50%", "100%", "150%"].map(lv => {
+    const rows = accRes.filter(r => r.lv === lv);
+    const recs = rows.map(r => r.rec).filter(v => v != null);
+    const mean = recs.length ? recs.reduce((a, b) => a + b, 0) / recs.length : null;
+    const lo = lv === "LOQ" ? 70 : 80, hi = lv === "LOQ" ? 130 : 120;
+    return { lv, mean, lo, hi, pass: mean != null ? mean >= lo && mean <= hi : null };
+  });
+
+  const precRSD = nitroCalcRSD(precD.map(d => d.v));
+  const precMean = nitroCalcMean(precD.map(d => d.v));
+  const precPass = precRSD != null ? precRSD <= 15 : null;
+  const sysAreaRSD = nitroCalcRSD(sysD.map(d => d.area));
+  const sysRTRSD = nitroCalcRSD(sysD.map(d => d.rt));
+  const sysPass = sysAreaRSD != null ? sysAreaRSD <= 5 : null;
+
+  const allPass = !!linRes && linRes.r2 >= 0.99 && accGrp.every(g => g.pass !== false) && (precRSD == null || precRSD <= 15) && (sysAreaRSD == null || sysAreaRSD <= 5) && (lodSN === "" || parseFloat(lodSN) >= 3) && (loqSN === "" || parseFloat(loqSN) >= 10);
+
+  const NITRO_TABS = [
+    { id: "setup", icon: "🧬", label: "① Setup" },
+    { id: "calc", icon: "⚗️", label: "② Calculator" },
+    { id: "requirements", icon: "📐", label: "③ Requirements" },
+    { id: "data", icon: "📊", label: "④ Data Entry" },
+    { id: "report", icon: "📄", label: "⑤ Report" },
+  ];
+
+  const statusBadge = s => { if (s.includes("EXCEEDS")) return C.red; if (s.includes("Q3A")) return C.yellow; if (s === "Not tested") return C.muted; return C.green; };
+  const fmtN = (v, d = 3) => v == null || (typeof v === "number" && isNaN(v)) ? "—" : Number(v).toFixed(d);
+
+  return (
+    <div>
+      <h2 style={{ margin: "0 0 2px", fontSize: 20 }}>⚗️ NitroQC — Nitrosamine Impurity Calculation</h2>
+      <div style={{ color: C.muted, fontSize: 12, marginBottom: 16 }}>ICH Q2(R2) · ICH M7(R2) · FDA · USP &lt;1225&gt; · EMA Nitrosamine Q&A · CPCA Classification</div>
+
+      {/* Sub-tab bar */}
+      <div style={{ display: "flex", gap: 3, marginBottom: 20, flexWrap: "wrap", background: C.header, padding: "8px 10px", borderRadius: 8, border: `1px solid ${C.border}` }}>
+        {NITRO_TABS.map(t => (
+          <button key={t.id} onClick={() => setNitroTab(t.id)} style={{ ...btn(nitroTab === t.id ? C.teal : "transparent", true), color: nitroTab === t.id ? "#fff" : C.muted, border: `1px solid ${nitroTab === t.id ? C.teal : "transparent"}`, padding: "6px 14px" }}>
+            {t.icon} {t.label}
+          </button>
+        ))}
+      </div>
+
+      {/* ── SETUP ── */}
+      {nitroTab === "setup" && (
+        <>
+          <div style={card()}>
+            <div style={{ fontSize: 13, fontWeight: 700, color: C.teal, marginBottom: 16 }}>Product & Study Information</div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+              {[["Product / Drug Name", "name", "text", "e.g., Atorvastatin Tablets"], ["Batch / Lot Number", "batch", "text", "e.g., BN-2026-001"], ["Max Daily Dose — MDD (mg/day) ★", "mdd", "number", "Required for limit calculation"], ["Strength", "strength", "text", "e.g., 10 mg"], ["Analyst Name", "analyst", "text", "Full name"], ["Date", "date", "date", ""], ["Company / Laboratory", "company", "text", "Organisation name"], ["Protocol Number", "protocol", "text", "e.g., VAL-NIT-001"]].map(([label, key, type, ph]) => (
+                <div key={key}>
+                  <label style={lbl}>{label}</label>
+                  <input type={type} value={prod[key]} onChange={P(key)} placeholder={ph} style={inp} />
+                </div>
+              ))}
+              <div>
+                <label style={lbl}>Dosage Form</label>
+                <select value={prod.form} onChange={P("form")} style={sel}>
+                  {["tablet", "capsule", "oral_solution", "oral_suspension", "injection", "topical", "inhalation", "patch"].map(f => (<option key={f} value={f}>{f.replace(/_/g, " ").replace(/\b\w/g, c => c.toUpperCase())}</option>))}
+                </select>
+              </div>
+              <div>
+                <label style={lbl}>Analytical Method</label>
+                <select value={prod.method} onChange={P("method")} style={sel}>
+                  {["LC-MS/MS (MRM)", "LC-HRMS", "GC-MS/MS", "GC-FID/TEA", "HPLC-UV"].map(m => (<option key={m}>{m}</option>))}
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div style={card()}>
+            <div style={{ fontSize: 13, fontWeight: 700, color: C.teal, marginBottom: 14 }}>Add Nitrosamine Impurity</div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+              <div>
+                <label style={lbl}>Nitrosamine / NDSRI</label>
+                <select value={adding.dbId} onChange={e => setAdding({ ...adding, dbId: e.target.value, aiSrc: e.target.value === "custom" ? "cpca" : "db" })} style={sel}>
+                  {NITROSAMINES_DB.map(n => (<option key={n.id} value={n.id}>{n.abbr} — {n.name}{n.ai ? ` [AI: ${n.ai} ng/day]` : ""}</option>))}
+                </select>
+              </div>
+              {adding.dbId === "custom" && (
+                <>
+                  <div>
+                    <label style={lbl}>NDSRI / Custom Name</label>
+                    <input value={adding.custName} onChange={e => setAdding({ ...adding, custName: e.target.value })} placeholder="e.g., N-Nitroso-atorvastatin" style={inp} />
+                  </div>
+                  <div>
+                    <label style={lbl}>AI Determination Method</label>
+                    <select value={adding.aiSrc} onChange={e => setAdding({ ...adding, aiSrc: e.target.value })} style={sel}>
+                      <option value="cpca">CPCA Category (ICH M7 Appendix 2)</option>
+                      <option value="manual">TD50-derived AI — manual entry</option>
+                      <option value="eat_neg">Enhanced Ames Test negative → 1500 ng/day</option>
+                      <option value="tgr_neg">In vivo TGR negative (OECD 488) → ICH Q3A/B</option>
+                    </select>
+                  </div>
+                  {adding.aiSrc === "cpca" && (
+                    <div>
+                      <label style={lbl}>CPCA Category (EMA Appendix 2)</label>
+                      <select value={adding.cpca} onChange={e => setAdding({ ...adding, cpca: parseInt(e.target.value) })} style={sel}>
+                        {CPCA_DB.map(c => <option key={c.cat} value={c.cat}>{c.desc}</option>)}
+                      </select>
+                    </div>
+                  )}
+                  {adding.aiSrc === "manual" && (
+                    <div>
+                      <label style={lbl}>AI Value (ng/day)</label>
+                      <input type="number" value={adding.custAI} onChange={e => setAdding({ ...adding, custAI: e.target.value })} placeholder="Enter in ng/day" style={inp} />
+                    </div>
+                  )}
+                </>
+              )}
+              <div>
+                <label style={lbl}>Detected Level (ppb) — optional</label>
+                <input type="number" value={adding.detected} onChange={e => setAdding({ ...adding, detected: e.target.value })} placeholder="Leave blank if not yet tested" style={inp} />
+              </div>
+            </div>
+            <button onClick={addNit} style={{ ...btn(C.teal), marginTop: 14 }}>+ Add Nitrosamine</button>
+          </div>
+
+          {nitList.length > 0 && (
+            <div style={card()}>
+              <div style={{ fontSize: 13, fontWeight: 700, color: C.teal, marginBottom: 12 }}>Nitrosamines in Scope — {nitList.length} Compound{nitList.length > 1 ? "s" : ""}</div>
+              {nitList.map((n, i) => (
+                <div key={n.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", background: C.bg, borderRadius: 8, padding: "10px 14px", marginBottom: 6 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                    <span style={{ fontSize: 13, fontWeight: 600 }}>{n.name}</span>
+                    {n.ai ? <span style={badge(C.teal)}>AI: {n.ai} ng/day</span> : <span style={badge(C.yellow)}>ICH Q3A/B</span>}
+                    {n.detected && <span style={badge(C.yellow)}>Detected: {n.detected} ppb</span>}
+                  </div>
+                  <button onClick={() => setNitList(nitList.filter((_, j) => j !== i))} style={{ ...btn(C.red, true) }}>✕</button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {!mdd && <div style={{ ...card({ padding: "12px 16px" }), borderColor: C.yellow, background: C.yellow + "11" }}><span style={{ color: C.yellow, fontSize: 12 }}>⚠ Enter Max Daily Dose (MDD) above to enable limit calculations.</span></div>}
+          {mdd > 0 && nitList.length === 0 && <div style={{ ...card({ padding: "12px 16px" }), borderColor: C.muted, background: C.muted + "11" }}><span style={{ color: C.muted, fontSize: 12 }}>Add at least one nitrosamine compound above to proceed.</span></div>}
+        </>
+      )}
+
+      {/* ── CALCULATOR ── */}
+      {nitroTab === "calc" && (
+        <>
+          {!mdd && <div style={{ ...card({ padding: "12px 16px" }), borderColor: C.yellow, background: C.yellow + "11" }}><span style={{ color: C.yellow, fontSize: 12 }}>⚠ Enter Max Daily Dose (MDD) in Setup first.</span></div>}
+          {nitList.length === 0 && <div style={{ ...card({ padding: "12px 16px" }), borderColor: C.yellow, background: C.yellow + "11" }}><span style={{ color: C.yellow, fontSize: 12 }}>⚠ Add at least one nitrosamine in Setup.</span></div>}
+
+          {calcList.map(n => (
+            <div key={n.id} style={card()}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 14, flexWrap: "wrap", gap: 8 }}>
+                <div>
+                  <div style={{ fontSize: 14, fontWeight: 700 }}>{n.name}</div>
+                  <div style={{ fontSize: 11, color: C.muted, marginTop: 2 }}>AI = {n.ai ?? "N/A"} ng/day · MDD = {mdd || "—"} mg/day · {prod.form?.replace(/_/g, " ")}</div>
+                </div>
+                <span style={badge(statusBadge(n.status))}>{n.status}</span>
+              </div>
+              {n.noAI ? (
+                <div style={{ background: C.bg, borderRadius: 8, padding: "12px 14px", fontSize: 12, color: C.muted, lineHeight: 1.7 }}>
+                  Tested negative in well-conducted in vivo TGR mutagenicity study (OECD 488). Control according to <span style={{ color: C.teal, fontWeight: 700 }}>ICH Q3A(R2) / ICH Q3B(R2)</span> qualification thresholds.
+                </div>
+              ) : (
+                <>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10, marginBottom: 12 }}>
+                    {[
+                      { lbl: "🎯 Spec. Limit", val: n.limit, note: "= AI ÷ MDD", color: C.teal },
+                      { lbl: "🔬 LOQ — Routine QC", val: n.loqR, note: "≤ 100% of limit", color: C.cyan },
+                      { lbl: "⏭ LOQ — Skip Testing", val: n.loqS, note: "≤ 30% of limit", color: C.accent },
+                      { lbl: "🚫 LOQ — Omit Spec", val: n.loqO, note: "≤ 10% of limit", color: C.purple },
+                      { lbl: "👁 LOD Estimate", val: n.lod, note: "≈ LOQ-skip ÷ 3.3", color: C.yellow },
+                      { lbl: "📏 Detected Level", val: n.det, note: n.pctAI != null ? `${fmtN(n.pctAI, 1)}% of AI limit` : "Not tested", color: n.pctAI != null ? (n.pctAI > 100 ? C.red : C.green) : C.muted },
+                    ].map(item => (
+                      <div key={item.lbl} style={{ background: C.bg, borderRadius: 8, padding: "10px 12px" }}>
+                        <div style={{ fontSize: 10, color: C.muted, marginBottom: 4 }}>{item.lbl}</div>
+                        <div style={{ fontSize: 22, fontWeight: 700, fontFamily: "monospace", color: item.color }}>{item.val != null ? fmtN(item.val, 3) : "—"}</div>
+                        <div style={{ fontSize: 10, color: C.muted, marginTop: 2 }}>{item.note} · ppb</div>
+                      </div>
+                    ))}
+                  </div>
+                  <div style={{ background: C.bg + "cc", borderRadius: 8, padding: "10px 12px", fontSize: 11, color: C.muted, lineHeight: 1.8 }}>
+                    <span style={{ color: C.teal, fontWeight: 700 }}>ICH M7(R2) Formula: </span>
+                    Limit (ppb) = AI (ng/day) ÷ MDD (mg/day) = <span style={{ color: C.text }}>{n.ai}</span> ÷ <span style={{ color: C.text }}>{mdd}</span> = <strong style={{ color: C.teal, fontFamily: "monospace" }}>{fmtN(n.limit, 3)} ppb</strong>
+                    <span style={{ marginLeft: 12, color: C.border }}>| Same route; no route corrections (EMA Q&A 10)</span>
+                  </div>
+                </>
+              )}
+            </div>
+          ))}
+
+          {calcList.filter(n => n.limit).length > 1 && (
+            <div style={card()}>
+              <div style={{ fontSize: 13, fontWeight: 700, color: C.teal, marginBottom: 10 }}>Multiple Nitrosamines — Combined Risk Assessment (ICH M7 §4)</div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                <div style={{ background: C.bg, borderRadius: 8, padding: "14px" }}>
+                  <div style={{ fontSize: 11, fontWeight: 700, color: C.teal, marginBottom: 6 }}>Option 1 — Most Potent NA Controls Total</div>
+                  <div style={{ fontSize: 11, color: C.muted, marginBottom: 8 }}>Total NA limit = AI limit of the most potent (lowest limit) nitrosamine</div>
+                  {(() => { const wl = calcList.filter(n => n.limit); if (!wl.length) return null; const most = wl.reduce((a, b) => a.limit < b.limit ? a : b); return (<><div style={{ fontSize: 28, fontWeight: 700, fontFamily: "monospace", color: C.teal }}>{fmtN(most.limit, 3)} ppb</div><div style={{ fontSize: 10, color: C.muted, marginTop: 4 }}>= {most.name?.split("—")[0]?.trim()}</div></>); })()}
+                </div>
+                <div style={{ background: C.bg, borderRadius: 8, padding: "14px" }}>
+                  <div style={{ fontSize: 11, fontWeight: 700, color: C.teal, marginBottom: 6 }}>Option 2 — Flexible (∑ Xᵢ/AIᵢ ≤ 100%)</div>
+                  <div style={{ fontSize: 11, color: C.muted, marginBottom: 8 }}>Sum of fractions of AI must not exceed 100%</div>
+                  {calcList.some(n => n.pctAI != null) ? (() => { const total = calcList.reduce((s, n) => s + (n.pctAI || 0), 0); return (<><div style={{ fontSize: 28, fontWeight: 700, fontFamily: "monospace", color: total > 100 ? C.red : C.green }}>{fmtN(total, 1)}%</div><div style={{ marginTop: 6 }}><span style={badge(total <= 100 ? C.green : C.red)}>{total <= 100 ? "WITHIN LIMIT" : "EXCEEDS LIMIT"} — ≤ 100%</span></div></>); })() : (<div style={{ fontSize: 11, color: C.muted }}>Enter detected levels in Setup to calculate</div>)}
+                </div>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
+      {/* ── REQUIREMENTS ── */}
+      {nitroTab === "requirements" && (
+        <div style={card()}>
+          <div style={{ fontSize: 13, fontWeight: 700, color: C.teal, marginBottom: 4 }}>Validation Parameters — Acceptance Criteria</div>
+          <div style={{ fontSize: 11, color: C.muted, marginBottom: 16 }}>Per ICH Q2(R1) · ICH Q2(R2) (2023) · ICH M7(R2) · FDA Bioanalytical Guidance (2018) · USP &lt;1225&gt;</div>
+          {[
+            { n: "1. Specificity / Selectivity", crit: "No interference at analyte RT", ref: "ICH Q2(R2) §5.1", pts: ["No interfering peaks in blank matrix at RT of each nitrosamine", "Resolution from nearest co-eluting peak ≥ 1.5 (USP)", "Demonstrate absence of matrix effect for LC-MS/MS", "Test minimum 6 individual lots of blank matrix", "Exclude false-positives (e.g. DMF co-eluting with NDMA) — use accurate mass or MS/MS"] },
+            { n: "2. Linearity", crit: "R² ≥ 0.99 · 6 levels · 30–150% of limit", ref: "ICH Q2(R2) §5.3 · ICH M7(R2)", pts: ["Minimum 5 non-zero concentration levels; recommended 6: 30, 50, 80, 100, 120, 150% of limit", "Acceptance: R² ≥ 0.99 (ICH M7/FDA); R² ≥ 0.999 preferred per ICH Q2(R2)", "y-intercept should not differ significantly from zero", "Plot and evaluate residuals — confirm random distribution", "Force-through-zero regression not acceptable without justification"] },
+            { n: "3. Accuracy / Recovery", crit: "LOQ: 70–130% · 50–150%: 80–120%", ref: "ICH Q2(R2) §5.4 · FDA (2018)", pts: ["Minimum 9 determinations: 3 concentration levels × 3 replicates", "Recommended levels: LOQ, 50%, 100%, 150% of specification limit", "At LOQ: 70–130% recovery; %RSD ≤ 20%", "At 50–150%: 80–120% recovery; %RSD ≤ 15%"] },
+            { n: "4. Precision", crit: "%RSD ≤ 15% (≤ 20% at LOQ)", ref: "ICH Q2(R2) §5.5", pts: ["Repeatability: n ≥ 6 replicates at 100% of limit, same day/analyst/equipment", "Intermediate precision: different days, analysts, or equipment", "Repeatability %RSD ≤ 15% at working level; ≤ 20% at LOQ"] },
+            { n: "5. LOD", crit: "S/N ≥ 3 at LOD level", ref: "ICH Q2(R2) §5.2", pts: ["S/N method: measure S/N at LOD → accept if S/N ≥ 3", "Statistical method: LOD = 3.3σ/S", "Confirm by actual analysis at the LOD concentration"] },
+            { n: "6. LOQ", crit: "S/N ≥ 10 · Recovery 70–130% · %RSD ≤ 20%", ref: "ICH Q2(R2) §5.2 · ICH M7(R2)", pts: ["S/N ≥ 10 at LOQ concentration", "ICH M7 — Routine QC: LOQ ≤ AI specification limit (100%)", "ICH M7 — Skip testing: LOQ ≤ 30% of AI limit", "ICH M7 — Omit specification: LOQ ≤ 10% of AI limit"] },
+            { n: "7. System Suitability", crit: "Area %RSD ≤ 5% · RT %RSD ≤ 2% · Tailing 0.8–2.0", ref: "USP <621> · ICH Q2(R2)", pts: ["Minimum 5 consecutive injections of working standard at 100% of limit", "Peak area %RSD ≤ 5%; Retention time %RSD ≤ 2%", "Tailing factor (T): 0.8 ≤ T ≤ 2.0; Theoretical plates N ≥ 2000"] },
+          ].map(item => (
+            <div key={item.n} style={{ ...card({ marginBottom: 10, padding: "14px 16px" }), border: `1px solid ${C.border}55` }}>
+              <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", marginBottom: 8, flexWrap: "wrap", gap: 6 }}>
+                <span style={{ fontSize: 13, fontWeight: 700 }}>{item.n}</span>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <span style={badge(C.teal)}>{item.crit}</span>
+                  <span style={{ fontSize: 10, color: C.muted, fontFamily: "monospace" }}>{item.ref}</span>
+                </div>
+              </div>
+              <ul style={{ margin: 0, paddingLeft: 0, listStyle: "none" }}>
+                {item.pts.map((p, i) => (<li key={i} style={{ display: "flex", gap: 8, fontSize: 11, color: C.muted, padding: "2px 0", lineHeight: 1.6 }}><span style={{ color: C.teal, flexShrink: 0 }}>▸</span>{p}</li>))}
+              </ul>
+            </div>
+          ))}
+
+          {calcList.filter(n => n.limit).length > 0 && (
+            <div style={{ ...card({ marginTop: 8 }) }}>
+              <div style={{ fontSize: 13, fontWeight: 700, color: C.teal, marginBottom: 12 }}>ICH M7(R2) LOQ Targets for This Product</div>
+              {calcList.filter(n => n.limit).map(n => (
+                <div key={n.id} style={{ background: C.bg, borderRadius: 8, padding: "12px 14px", marginBottom: 10 }}>
+                  <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 8 }}>{n.name}</div>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8 }}>
+                    {[{ lbl: "Routine testing", val: n.loqR, note: "LOQ ≤ 100% of limit" }, { lbl: "Skip testing", val: n.loqS, note: "LOQ ≤ 30% of limit" }, { lbl: "Omit spec limit", val: n.loqO, note: "LOQ ≤ 10% of limit" }].map(x => (
+                      <div key={x.lbl} style={{ background: C.card, borderRadius: 6, padding: "10px 12px" }}>
+                        <div style={{ fontSize: 10, color: C.muted, marginBottom: 4 }}>{x.lbl}</div>
+                        <div style={{ fontSize: 16, fontWeight: 700, fontFamily: "monospace", color: C.teal }}>≤ {fmtN(x.val, 3)} ppb</div>
+                        <div style={{ fontSize: 10, color: C.muted, marginTop: 2 }}>{x.note}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ── DATA ENTRY ── */}
+      {nitroTab === "data" && (
+        <>
+          {/* Linearity */}
+          <div style={card()}>
+            <div style={{ fontSize: 13, fontWeight: 700, color: C.teal, marginBottom: 6 }}>Linearity Data Entry (6 Levels)</div>
+            <div style={{ fontSize: 11, color: C.muted, marginBottom: 12 }}>Enter peak area / detector response for each concentration level. {firstLimit ? `Spec. limit = ${fmtN(firstLimit, 3)} ppb.` : "Set MDD and nitrosamine in Setup to show concentrations."}</div>
+            <div style={{ overflowX: "auto" }}>
+              <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                <thead><tr style={{ background: C.bg }}>{["Level (%)", "Conc. (ppb)", "Response (Area)", "Residual %"].map(h => (<th key={h} style={th}>{h}</th>))}</tr></thead>
+                <tbody>
+                  {linD.map((d, i) => {
+                    const conc = firstLimit ? firstLimit * d.pct / 100 : null;
+                    const fitted = linRes && conc != null ? linRes.slope * conc + linRes.intcpt : linRes ? linRes.slope * d.pct / 100 + linRes.intcpt : null;
+                    const resid = d.resp && fitted ? ((parseFloat(d.resp) - fitted) / fitted * 100) : null;
+                    return (
+                      <tr key={i} style={{ borderBottom: `1px solid ${C.border}33` }}>
+                        <td style={{ ...td2(), color: C.muted, fontFamily: "monospace" }}>{d.pct}%</td>
+                        <td style={{ ...td2(), fontFamily: "monospace", color: C.teal }}>{conc ? fmtN(conc, 4) : "—"}</td>
+                        <td style={td2()}><input type="number" value={d.resp} onChange={e => setLinD(linD.map((r, j) => j === i ? { ...r, resp: e.target.value } : r))} placeholder="Enter response" style={{ ...inp, width: 160 }} /></td>
+                        <td style={td2()}>{resid != null ? <span style={{ fontSize: 12, fontFamily: "monospace", color: Math.abs(resid) <= 15 ? C.green : C.red }}>{fmtN(resid, 1)}%</span> : <span style={{ color: C.border }}>—</span>}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            {linRes && (
+              <>
+                <NitroLinChart pts={linPts} slope={linRes.slope} intcpt={linRes.intcpt} />
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10, marginTop: 12 }}>
+                  {[{ lbl: "R²", val: fmtN(linRes.r2, 6), ok: linRes.r2 >= 0.99, crit: "≥ 0.99" }, { lbl: "Slope", val: fmtN(linRes.slope, 4), ok: null, crit: "" }, { lbl: "Intercept", val: fmtN(linRes.intcpt, 4), ok: null, crit: "" }].map(x => (
+                    <div key={x.lbl} style={{ background: C.bg, borderRadius: 8, padding: "10px 12px", border: `1px solid ${x.ok === true ? C.green : x.ok === false ? C.red : C.border}44` }}>
+                      <div style={{ fontSize: 10, color: C.muted, marginBottom: 4 }}>{x.lbl}</div>
+                      <div style={{ fontSize: 22, fontWeight: 700, fontFamily: "monospace" }}>{x.val}</div>
+                      {x.crit && <span style={badge(x.ok ? C.green : C.red)}>{x.ok ? "PASS" : "FAIL"} — {x.crit}</span>}
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* Accuracy */}
+          <div style={card()}>
+            <div style={{ fontSize: 13, fontWeight: 700, color: C.teal, marginBottom: 12 }}>Accuracy / Recovery — n=3 per Level</div>
+            {["LOQ", "50%", "100%", "150%"].map(lv => {
+              const rows = accD.filter(r => r.lv === lv);
+              const grp = accGrp.find(g => g.lv === lv);
+              return (
+                <div key={lv} style={{ marginBottom: 20 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8, flexWrap: "wrap" }}>
+                    <span style={{ fontSize: 12, fontWeight: 700 }}>{lv} Level</span>
+                    <span style={{ fontSize: 10, color: C.muted }}>Acceptance: {grp?.lo}–{grp?.hi}%</span>
+                    {grp?.mean != null && <span style={badge(grp.pass ? C.green : C.red)}>{grp.pass ? "PASS" : "FAIL"} — Mean: {fmtN(grp.mean, 1)}%</span>}
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 10 }}>
+                    {rows.map(r => {
+                      const res = accRes.find(x => x.id === r.id);
+                      const ok = res?.rec != null ? res.rec >= (grp?.lo ?? 0) && res.rec <= (grp?.hi ?? 999) : null;
+                      return (
+                        <div key={r.id} style={{ background: C.bg, borderRadius: 8, padding: "10px 12px", border: `1px solid ${ok === true ? C.green : ok === false ? C.red : C.border}44` }}>
+                          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 8 }}>
+                            <div><label style={lbl}>Spiked (ppb)</label><input type="number" value={r.spiked} onChange={e => setAccD(accD.map(row => row.id === r.id ? { ...row, spiked: e.target.value } : row))} placeholder="0.000" style={inp} /></div>
+                            <div><label style={lbl}>Found (ppb)</label><input type="number" value={r.found} onChange={e => setAccD(accD.map(row => row.id === r.id ? { ...row, found: e.target.value } : row))} placeholder="0.000" style={inp} /></div>
+                          </div>
+                          <div style={{ textAlign: "center" }}><div style={{ fontSize: 22, fontWeight: 700, fontFamily: "monospace", color: ok === true ? C.green : ok === false ? C.red : C.muted }}>{res?.rec != null ? fmtN(res.rec, 1) + "%" : "—"}</div>{res?.rec != null && <div style={{ fontSize: 10, color: C.muted }}>recovery</div>}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Precision */}
+          <div style={card()}>
+            <div style={{ fontSize: 13, fontWeight: 700, color: C.teal, marginBottom: 12 }}>Precision — Repeatability (n=6 at 100% of Limit)</div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(6, 1fr)", gap: 10, marginBottom: 14 }}>
+              {precD.map((d, i) => (<div key={d.id}><label style={lbl}>Rep. {i + 1}</label><input type="number" value={d.v} onChange={e => setPrecD(precD.map((r, j) => j === i ? { ...r, v: e.target.value } : r))} placeholder="ppb" style={inp} /></div>))}
+            </div>
+            {precRSD != null && (
+              <div style={{ display: "flex", alignItems: "center", gap: 20, background: (precPass ? C.green : C.red) + "11", border: `1px solid ${(precPass ? C.green : C.red)}44`, borderRadius: 8, padding: "14px 16px", flexWrap: "wrap" }}>
+                <div><div style={{ fontSize: 10, color: C.muted }}>%RSD</div><div style={{ fontSize: 30, fontWeight: 700, fontFamily: "monospace" }}>{fmtN(precRSD, 2)}%</div></div>
+                <div><div style={{ fontSize: 10, color: C.muted }}>Mean</div><div style={{ fontSize: 18, fontFamily: "monospace" }}>{precMean != null ? fmtN(precMean, 3) : "—"}</div></div>
+                <span style={badge(precPass ? C.green : C.red)}>{precPass ? "PASS" : "FAIL"} — Criterion: ≤ 15%</span>
+              </div>
+            )}
+          </div>
+
+          {/* System Suitability */}
+          <div style={card()}>
+            <div style={{ fontSize: 13, fontWeight: 700, color: C.teal, marginBottom: 12 }}>System Suitability — 5 Injections of Working Standard</div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 10, marginBottom: 14 }}>
+              {sysD.map((d, i) => (<div key={d.id}><label style={lbl}>Inj. {i + 1}</label><input type="number" value={d.area} onChange={e => setSysD(sysD.map((r, j) => j === i ? { ...r, area: e.target.value } : r))} placeholder="Area" style={{ ...inp, marginBottom: 6 }} /><input type="number" value={d.rt} onChange={e => setSysD(sysD.map((r, j) => j === i ? { ...r, rt: e.target.value } : r))} placeholder="RT (min)" style={inp} /></div>))}
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+              {[{ lbl: "Peak Area %RSD", val: sysAreaRSD, crit: 5, pass: sysPass }, { lbl: "RT %RSD", val: sysRTRSD, crit: 2, pass: sysRTRSD != null ? sysRTRSD <= 2 : null }].map(x => (
+                <div key={x.lbl} style={{ background: C.bg, borderRadius: 8, padding: "12px 14px", border: `1px solid ${x.pass === true ? C.green : x.pass === false ? C.red : C.border}44` }}>
+                  <div style={{ fontSize: 10, color: C.muted, marginBottom: 4 }}>{x.lbl}</div>
+                  <div style={{ fontSize: 26, fontWeight: 700, fontFamily: "monospace" }}>{x.val != null ? fmtN(x.val, 2) + "%" : "—"}</div>
+                  {x.pass != null && <span style={badge(x.pass ? C.green : C.red)}>{x.pass ? "PASS" : "FAIL"} — ≤ {x.crit}%</span>}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* LOD/LOQ */}
+          <div style={card()}>
+            <div style={{ fontSize: 13, fontWeight: 700, color: C.teal, marginBottom: 12 }}>LOD / LOQ — Signal-to-Noise Ratio</div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 14 }}>
+              {[{ lbl: "LOD S/N (measured at LOD concentration)", val: lodSN, set: setLodSN, crit: 3, pLabel: "S/N ≥ 3" }, { lbl: "LOQ S/N (measured at LOQ concentration)", val: loqSN, set: setLoqSN, crit: 10, pLabel: "S/N ≥ 10" }].map(x => (
+                <div key={x.lbl}>
+                  <label style={lbl}>{x.lbl}</label>
+                  <input type="number" value={x.val} onChange={e => x.set(e.target.value)} placeholder={`e.g., ${x.crit + 0.5}`} style={inp} />
+                  {x.val !== "" && <div style={{ marginTop: 6 }}><span style={badge(parseFloat(x.val) >= x.crit ? C.green : C.red)}>{parseFloat(x.val) >= x.crit ? "PASS" : "FAIL"} — Criterion: {x.pLabel}</span></div>}
+                </div>
+              ))}
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* ── REPORT ── */}
+      {nitroTab === "report" && (
+        <>
+          <div style={{ ...card({ marginBottom: 14, padding: "14px 18px" }), borderColor: allPass ? C.green : C.yellow, background: (allPass ? C.green : C.yellow) + "0f", display: "flex", alignItems: "center", gap: 14 }}>
+            <div style={{ fontSize: 32 }}>{allPass ? "✅" : "⏳"}</div>
+            <div><div style={{ fontWeight: 700, fontSize: 14, color: allPass ? C.green : C.yellow }}>{allPass ? "Method Validation: ALL PARAMETERS PASSED" : "Validation In Progress — Complete all Data Entry sections"}</div><div style={{ fontSize: 11, color: C.muted, marginTop: 2 }}>All fields must be completed for a regulatory-ready report.</div></div>
+          </div>
+
+          <div style={card()}>
+            <div style={{ textAlign: "center", borderBottom: `1px solid ${C.border}`, paddingBottom: 16, marginBottom: 16 }}>
+              <div style={{ fontSize: 10, color: C.teal, textTransform: "uppercase", letterSpacing: "0.12em", marginBottom: 4 }}>Analytical Method Validation Report</div>
+              <div style={{ fontSize: 20, fontWeight: 700 }}>Determination of Nitrosamine Impurities</div>
+              <div style={{ fontSize: 12, color: C.muted, marginTop: 4 }}>in {prod.name || "[Product Name]"}</div>
+              <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", gap: 16, marginTop: 10, fontSize: 11 }}>
+                {[["Protocol", prod.protocol], ["Date", prod.date], ["Analyst", prod.analyst || "—"], ["Method", prod.method], ["Guideline", "ICH Q2(R2) · ICH M7(R2) · FDA · USP"]].map(([k, v]) => (<span key={k} style={{ color: C.muted }}>{k}: <strong style={{ color: C.text }}>{v}</strong></span>))}
+              </div>
+            </div>
+
+            <div style={{ fontSize: 11, fontWeight: 700, color: C.teal, textTransform: "uppercase", marginBottom: 8 }}>1. Product Information</div>
+            <table style={{ width: "100%", borderCollapse: "collapse", marginBottom: 20 }}>
+              <tbody>
+                {[["Product Name", prod.name || "—"], ["Batch Number", prod.batch || "—"], ["Dosage Form", prod.form?.replace(/_/g, " ") || "—"], ["Strength", prod.strength || "—"], ["Max Daily Dose (MDD)", prod.mdd ? `${prod.mdd} mg/day` : "—"], ["Company / Laboratory", prod.company || "—"], ["Analytical Method", prod.method]].map(([k, v]) => (
+                  <tr key={k} style={{ borderBottom: `1px solid ${C.border}22` }}>
+                    <td style={{ ...td2({ color: C.muted }), width: 200 }}>{k}</td>
+                    <td style={td2()}>{v}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+
+            <div style={{ fontSize: 11, fontWeight: 700, color: C.teal, textTransform: "uppercase", marginBottom: 8 }}>2. Calculated Limits per ICH M7(R2)</div>
+            <div style={{ overflowX: "auto", marginBottom: 20 }}>
+              <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                <thead><tr style={{ background: C.bg }}>{["Nitrosamine", "AI (ng/day)", "Spec. Limit (ppb)", "LOQ Routine", "LOQ Skip", "LOQ Omit Spec", "LOD Est.", "Status"].map(h => (<th key={h} style={th}>{h}</th>))}</tr></thead>
+                <tbody>
+                  {calcList.length > 0 ? calcList.map(n => (
+                    <tr key={n.id} style={{ borderBottom: `1px solid ${C.border}22` }}>
+                      <td style={{ ...td2(), fontWeight: 600, whiteSpace: "nowrap" }}>{n.name}</td>
+                      <td style={{ ...td2(), color: C.muted }}>{n.ai ?? "—"}</td>
+                      <td style={{ ...td2(), color: C.teal, fontFamily: "monospace", fontWeight: 700 }}>{n.limit ? fmtN(n.limit, 3) : "Q3A/B"}</td>
+                      <td style={{ ...td2(), fontFamily: "monospace" }}>{n.loqR ? fmtN(n.loqR, 3) : "—"}</td>
+                      <td style={{ ...td2(), fontFamily: "monospace" }}>{n.loqS ? fmtN(n.loqS, 3) : "—"}</td>
+                      <td style={{ ...td2(), fontFamily: "monospace" }}>{n.loqO ? fmtN(n.loqO, 3) : "—"}</td>
+                      <td style={{ ...td2(), fontFamily: "monospace" }}>{n.lod ? fmtN(n.lod, 3) : "—"}</td>
+                      <td style={td2()}><span style={badge(statusBadge(n.status))}>{n.status}</span></td>
+                    </tr>
+                  )) : <tr><td colSpan={8} style={{ ...td2(), textAlign: "center", color: C.muted, padding: 20 }}>No nitrosamines added</td></tr>}
+                </tbody>
+              </table>
+            </div>
+
+            <div style={{ fontSize: 11, fontWeight: 700, color: C.teal, textTransform: "uppercase", marginBottom: 8 }}>3. Validation Results Summary</div>
+            <div style={{ overflowX: "auto", marginBottom: 20 }}>
+              <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                <thead><tr style={{ background: C.bg }}>{["Parameter", "Result", "Acceptance Criterion", "Status", "Reference"].map(h => (<th key={h} style={th}>{h}</th>))}</tr></thead>
+                <tbody>
+                  {[
+                    { p: "Linearity (R²)", r: linRes ? fmtN(linRes.r2, 5) : "No data", c: "≥ 0.99", pass: linRes ? linRes.r2 >= 0.99 : null, ref: "ICH Q2(R2) §5.3" },
+                    { p: "Linearity — Slope", r: linRes ? fmtN(linRes.slope, 4) : "No data", c: "—", pass: null, ref: "ICH Q2(R2)" },
+                    { p: "Linearity — Intercept", r: linRes ? fmtN(linRes.intcpt, 4) : "No data", c: "≈ 0", pass: null, ref: "ICH Q2(R2)" },
+                    ...accGrp.map(g => ({ p: `Accuracy — ${g.lv}`, r: g.mean != null ? `${fmtN(g.mean, 1)}% (n=3)` : "No data", c: `${g.lo}–${g.hi}%`, pass: g.pass, ref: "ICH Q2(R2) §5.4" })),
+                    { p: "Precision — Repeatability %RSD", r: precRSD != null ? `${fmtN(precRSD, 2)}% (n=6)` : "No data", c: "≤ 15%", pass: precPass, ref: "ICH Q2(R2) §5.5" },
+                    { p: "System Suitability — Area %RSD", r: sysAreaRSD != null ? `${fmtN(sysAreaRSD, 2)}%` : "No data", c: "≤ 5%", pass: sysPass, ref: "USP <621>" },
+                    { p: "System Suitability — RT %RSD", r: sysRTRSD != null ? `${fmtN(sysRTRSD, 2)}%` : "No data", c: "≤ 2%", pass: sysRTRSD != null ? sysRTRSD <= 2 : null, ref: "USP <621>" },
+                    { p: "LOD (S/N)", r: lodSN || "No data", c: "S/N ≥ 3", pass: lodSN ? parseFloat(lodSN) >= 3 : null, ref: "ICH Q2(R2) §5.2" },
+                    { p: "LOQ (S/N)", r: loqSN || "No data", c: "S/N ≥ 10", pass: loqSN ? parseFloat(loqSN) >= 10 : null, ref: "ICH Q2(R2) §5.2" },
+                  ].map(row => (
+                    <tr key={row.p} style={{ borderBottom: `1px solid ${C.border}22` }}>
+                      <td style={{ ...td2(), color: C.muted }}>{row.p}</td>
+                      <td style={{ ...td2(), fontFamily: "monospace" }}>{row.r}</td>
+                      <td style={{ ...td2(), color: C.muted }}>{row.c}</td>
+                      <td style={td2()}>{row.pass === true ? <span style={badge(C.green)}>PASS</span> : row.pass === false ? <span style={badge(C.red)}>FAIL</span> : <span style={badge(C.muted)}>PENDING</span>}</td>
+                      <td style={{ ...td2(), fontFamily: "monospace", color: C.muted, fontSize: 10 }}>{row.ref}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div style={{ fontSize: 11, fontWeight: 700, color: C.teal, textTransform: "uppercase", marginBottom: 8 }}>4. Conclusion</div>
+            <div style={{ background: (allPass ? C.green : C.muted) + "0f", border: `1px solid ${allPass ? C.green : C.border}`, borderRadius: 8, padding: "14px 16px", fontSize: 12, color: C.text, lineHeight: 1.8, marginBottom: 24 }}>
+              {allPass ? `The analytical method for the determination of nitrosamine impurities in ${prod.name || "the referenced medicinal product"} has been successfully validated in compliance with ICH Q2(R2), ICH M7(R2), FDA Bioanalytical Method Validation Guidance (2018), and USP <1225>. All validation parameters meet their respective acceptance criteria. R² = ${linRes ? fmtN(linRes.r2, 5) : "—"}. The method is approved for routine quality control use.` : "Validation is in progress. Complete all sections in the Data Entry tab and ensure all acceptance criteria are met before signing off."}
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 20, textAlign: "center" }}>
+              {["Analyst", "Reviewed by — QC Manager", "Approved by — QA Director"].map((role, i) => (
+                <div key={role} style={{ borderTop: `1px solid ${C.border}`, paddingTop: 14 }}>
+                  <div style={{ fontSize: 12, fontWeight: 700 }}>{i === 0 && prod.analyst ? prod.analyst : "______________________"}</div>
+                  <div style={{ fontSize: 11, color: C.muted, marginTop: 4 }}>{role}</div>
+                  <div style={{ fontSize: 10, color: C.muted, marginTop: 4 }}>Date: _______________</div>
+                  <div style={{ fontSize: 10, color: C.muted, marginTop: 2 }}>Signature: __________</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+// ─── Dashboard ─────────────────────────────────────────────────────────────────
+function Dashboard({ projects, auditLog, store, usersDb }) {
+  const done = Object.values(store).filter(Boolean).length;
+  const approved = projects.filter(p => p.status === "APPROVED").length;
+  const activeUsers = Object.values(usersDb).filter(u => u.active).length;
+  const recentActions = ["CREATE", "CALCULATE", "APPROVE", "UPDATE"];
+  const actionCounts = recentActions.map(a => ({ label: a.substring(0, 4), value: auditLog.filter(e => e.action === a).length }));
+  const moduleStatus = [["📈 Linearity", "linearity"], ["🎯 Precision", "precision"], ["✅ Accuracy", "accuracy"], ["🔬 LOD/LOQ", "lodloq"], ["⚗️ Sys. Suit.", "ss"], ["🧊 Stability", "stability"]];
+  return (
+    <div>
+      <h2 style={{ margin: "0 0 20px", fontSize: 20 }}>📊 Dashboard</h2>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(4,1fr)", gap: 12, marginBottom: 20 }}>
+        {[["Projects", projects.length, C.accent, [1, 2, 2, 3, 3]], ["Approved", approved, C.green, [0, 0, 1, 1, 1]], ["ICH Modules", `${done}/6`, C.purple, null], ["Active Users", activeUsers, C.orange, null]].map(([l, v, c, spark]) => (
+          <div key={l} style={{ ...card({ marginBottom: 0 }), textAlign: "center" }}>
+            <div style={{ fontSize: 26, fontWeight: 700, color: c }}>{v}</div>
+            <div style={{ fontSize: 11, color: C.muted, marginTop: 4 }}>{l}</div>
+            {spark && <div style={{ display: "flex", justifyContent: "center", marginTop: 4 }}><Sparkline values={spark} color={c} /></div>}
+          </div>
+        ))}
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16, marginBottom: 16 }}>
+        <div style={card({ marginBottom: 0 })}>
+          <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 10 }}>ICH Q2(R2) Module Status</div>
+          {moduleStatus.map(([l, k]) => (<div key={k} style={{ display: "flex", alignItems: "center", padding: "6px 0", borderBottom: `1px solid ${C.border}22` }}><span style={{ fontSize: 12, flex: 1 }}>{l}</span><span style={badge(store[k] ? C.green : C.muted)}>{store[k] ? "✅ Done" : "Pending"}</span></div>))}
+        </div>
+        <div style={card({ marginBottom: 0 })}>
+          <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 10 }}>Audit Event Distribution</div>
+          <BarChart data={actionCounts} color={C.accent} label="Events by action type" />
+          <div style={{ fontSize: 11, color: C.muted, marginTop: 8 }}>Total: {auditLog.length} events</div>
+        </div>
+      </div>
+      <div style={card()}>
+        <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 10 }}>Recent Audit Events</div>
+        {auditLog.length === 0 && <div style={{ color: C.muted, fontSize: 13 }}>No events yet.</div>}
+        {auditLog.slice(0, 8).map(e => (
+          <div key={e.id} style={{ display: "flex", gap: 8, alignItems: "center", padding: "5px 0", borderBottom: `1px solid ${C.border}22` }}>
+            <span style={badge({ APPROVE: C.green, CREATE: C.accent, CALCULATE: C.purple, UPDATE: C.yellow }[e.action] || C.muted)}>{e.action}</span>
+            <span style={{ fontSize: 12, flex: 1 }}>{e.entity} — {e.record}</span>
+            <span style={{ fontSize: 11, color: C.muted, fontFamily: "monospace" }}>{e.timestamp}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ─── Projects ──────────────────────────────────────────────────────────────────
+function Projects({ projects, setProjects, user, addAudit, setSigModal, usersDb }) {
+  const [form, setForm] = useState({ name: "", analyte: "", matrix: "", instrument: "", show: false });
+  const create = () => { if (!form.name) return; const p = { id: "PRJ-" + uid(), name: form.name, analyte: form.analyte, matrix: form.matrix, instrument: form.instrument, analyst: user.name, status: "DRAFT", version: 1, created: now() }; setProjects(prev => [p, ...prev]); addAudit({ action: "CREATE", entity: "Project", record: p.id, field: "status", newValue: "DRAFT" }); setForm({ name: "", analyte: "", matrix: "", instrument: "", show: false }); };
+  const sc = s => s === "APPROVED" ? C.green : s === "IN_PROGRESS" ? C.yellow : s === "UNDER_REVIEW" ? C.purple : C.muted;
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 20 }}>
+        <h2 style={{ margin: 0, fontSize: 20 }}>📁 Projects</h2>
+        {user.role !== "ADMIN" && <button style={btn()} onClick={() => setForm(f => ({ ...f, show: true }))}>+ New Project</button>}
+      </div>
+      {form.show && (<div style={card()}>
+        <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 12 }}>New Validation Project</div>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+          {[["Method Name *", "name"], ["Analyte", "analyte"], ["Matrix", "matrix"], ["Instrument ID", "instrument"]].map(([l, k]) => (<div key={k}><div style={{ fontSize: 11, color: C.muted, marginBottom: 4 }}>{l}</div><input value={form[k]} onChange={e => setForm(f => ({ ...f, [k]: e.target.value }))} style={{ ...inp }} /></div>))}
+        </div>
+        <div style={{ marginTop: 12, display: "flex", gap: 8 }}>
+          <button style={btn(C.green)} onClick={create}>Create</button>
+          <button style={btn(C.muted)} onClick={() => setForm(f => ({ ...f, show: false }))}>Cancel</button>
+        </div>
+      </div>)}
+      {projects.map(p => (<div key={p.id} style={{ ...card({ display: "flex", alignItems: "center", gap: 12 }) }}>
+        <div style={{ flex: 1 }}>
+          <div style={{ fontWeight: 600 }}>{p.name}</div>
+          <div style={{ fontSize: 12, color: C.muted, marginTop: 2 }}>{p.id} · {p.analyte} · {p.matrix} · {p.instrument}</div>
+          <div style={{ fontSize: 11, color: C.muted, marginTop: 2 }}>Analyst: {p.analyst} · {p.created}</div>
+          {p.approvedBy && <div style={{ fontSize: 11, color: C.green, marginTop: 2 }}>✅ Approved by {p.approvedBy} · {p.approvedAt}</div>}
+        </div>
+        <span style={badge(sc(p.status))}>{p.status}</span>
+        {!p.locked && user.role === "QA" && (<button style={btn(C.green, true)} onClick={() => setSigModal({ entity: "Project", record: p.id, usersDb, onSign: () => setProjects(prev => prev.map(x => x.id === p.id ? { ...x, status: "APPROVED", locked: true, approvedBy: user.name, approvedAt: now(), hash: simHash(x) } : x)) })}>Approve</button>)}
+        {p.locked && <span>🔒</span>}
+      </div>))}
+      {projects.length === 0 && <div style={{ color: C.muted, textAlign: "center", marginTop: 40 }}>No projects yet.</div>}
+    </div>
+  );
+}
+
+// ─── Linearity ─────────────────────────────────────────────────────────────────
+function LinearityMod({ user, addAudit, setSigModal, onResult, usersDb }) {
+  const [pts, setPts] = useState(SAMPLE_LIN);
+  const [model, setModel] = useState("LINEAR");
+  const [criteria] = useState({ r2Min: 0.999, biasMax: 15 });
+  const [result, setResult] = useState(null);
+  const [rawText, setRaw] = useState("");
+  const [tab, setTab] = useState("data");
+  const run = () => { const r = calcLinearity(pts, model); const acc = checkAcc("LINEARITY", r, criteria); const res = { ...r, acceptance: acc }; setResult(res); onResult(res); addAudit({ action: "CALCULATE", entity: "Linearity", record: "LIN-" + uid(), field: "R²", newValue: String(r.r2) }); setTab("results"); };
+  const parseCSV = () => { try { const parsed = rawText.trim().split("\n").map(l => { const p = l.split(",").map(s => s.trim()); return { conc: parseFloat(p[0]), area: parseFloat(p[1]) }; }).filter(p => !isNaN(p.conc) && !isNaN(p.area)); setPts(parsed); setRaw(""); setTab("data"); } catch { alert("Invalid CSV."); } };
+  return (
+    <div>
+      <h2 style={{ margin: "0 0 4px", fontSize: 20 }}>📈 Linearity & Range</h2>
+      <div style={{ color: C.muted, fontSize: 12, marginBottom: 16 }}>Weighted Regression · Back-Calculation · %Bias · ICH Q2(R2)</div>
+      <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 14 }}>
+        {[["data", "Data"], ["csv", "CSV Import"], ["results", "Results"]].map(([k, l]) => (<button key={k} style={tabBtn(tab === k)} onClick={() => setTab(k)}>{l}</button>))}
+        <select value={model} onChange={e => setModel(e.target.value)} style={{ background: C.bg, border: `1px solid ${C.border}`, borderRadius: 6, padding: "4px 8px", color: C.text, fontSize: 12, marginLeft: "auto" }}>
+          <option value="LINEAR">Linear</option><option value="W1">Weighted 1/x</option><option value="W2">Weighted 1/x²</option>
+        </select>
+        <button style={btn(C.green, true)} onClick={run}>▶ Calculate</button>
+      </div>
+      {tab === "data" && (<div style={card()}><div style={{ maxHeight: 300, overflowY: "auto" }}><table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}><thead><tr style={{ background: C.bg }}>{["#", "Conc", "Area", ""].map(h => <th key={h} style={{ padding: "6px 8px", textAlign: "left", color: C.muted, borderBottom: `1px solid ${C.border}` }}>{h}</th>)}</tr></thead><tbody>{pts.map((p, i) => (<tr key={i} style={{ borderBottom: `1px solid ${C.border}22` }}><td style={{ padding: "4px 8px", color: C.muted }}>{i + 1}</td>{["conc", "area"].map(k => (<td key={k} style={{ padding: "4px 8px" }}><input type="number" value={p[k]} onChange={e => setPts(prev => prev.map((x, j) => j === i ? { ...x, [k]: +e.target.value } : x))} style={{ width: 90, background: C.bg, border: `1px solid ${C.border}`, borderRadius: 4, padding: "3px 6px", color: C.text, fontSize: 12 }} /></td>))}<td style={{ padding: "4px 8px" }}><button style={btn(C.red, true)} onClick={() => setPts(p => p.filter((_, j) => j !== i))}>✕</button></td></tr>))}</tbody></table></div><button style={{ ...btn(C.border, true), marginTop: 10 }} onClick={() => setPts(p => [...p, { conc: 0, area: 0 }])}>+ Row</button></div>)}
+      {tab === "csv" && (<div style={card()}><div style={{ fontSize: 13, fontWeight: 600, marginBottom: 8 }}>CSV Import</div><textarea value={rawText} onChange={e => setRaw(e.target.value)} rows={8} placeholder={"1,1200\n2,2390\n5,5980"} style={{ ...inp, fontFamily: "monospace", resize: "vertical" }} /><div style={{ marginTop: 8, display: "flex", gap: 8 }}><button style={btn(C.accent)} onClick={parseCSV}>Import</button><button style={btn(C.green)} onClick={() => { setPts(SAMPLE_LIN); setTab("data"); }}>Load Sample</button></div></div>)}
+      {tab === "results" && result && (<><div style={card()}><div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}><div style={{ fontSize: 14, fontWeight: 600 }}>Regression Results</div><span style={badge(result.acceptance.pass ? C.green : C.red)}>{result.acceptance.pass ? "✅ PASS" : "❌ FAIL"}</span></div><div style={{ display: "grid", gridTemplateColumns: "repeat(3,1fr)", gap: 10 }}>{[["Slope", result.slope], ["Intercept", result.intercept], ["R²", result.r2], ["Model", result.model], ["R² Criteria", "≥ 0.999"], ["Points", pts.length]].map(([l, v]) => (<div key={l} style={{ background: C.bg, borderRadius: 6, padding: "10px 12px" }}><div style={{ fontSize: 10, color: C.muted, marginBottom: 2 }}>{l}</div><div style={{ fontWeight: 700 }}>{v}</div></div>))}</div><LinChart pts={pts} slope={result.slope} intercept={result.intercept} /></div><div style={card()}><div style={{ fontSize: 13, fontWeight: 600, marginBottom: 10 }}>Back-Calculation Table</div><table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}><thead><tr style={{ background: C.bg }}>{["Nominal", "Calculated", "%Bias", "Status"].map(h => <th key={h} style={{ padding: "6px 8px", textAlign: "left", color: C.muted, borderBottom: `1px solid ${C.border}` }}>{h}</th>)}</tr></thead><tbody>{result.backCalc.map((r, i) => { const pass = Math.abs(r.bias) <= criteria.biasMax; return (<tr key={i} style={{ borderBottom: `1px solid ${C.border}22` }}><td style={{ padding: "5px 8px" }}>{r.nominal}</td><td style={{ padding: "5px 8px" }}>{r.calculated}</td><td style={{ padding: "5px 8px", color: pass ? C.green : C.red, fontWeight: 600 }}>{r.bias}%</td><td style={{ padding: "5px 8px" }}><span style={badge(pass ? C.green : C.red)}>{pass ? "PASS" : "FAIL"}</span></td></tr>); })}</tbody></table></div>{(user.role === "REVIEWER" || user.role === "QA") && (<button style={btn(C.purple)} onClick={() => setSigModal({ entity: "Linearity", record: "LIN-" + uid(), usersDb, onSign: () => {} })}>✍️ Sign Result</button>)}</>)}
+      {tab === "results" && !result && <div style={{ color: C.muted, textAlign: "center", marginTop: 40 }}>Run calculation first.</div>}
+    </div>
+  );
+}
+
+// ─── Precision ─────────────────────────────────────────────────────────────────
+function PrecisionMod({ user, addAudit, onResult }) {
+  const [groups, setGroups] = useState([{ level: "Low (1 ng/mL)", values: [1.02, 0.98, 1.01, 0.99, 1.03] }, { level: "Mid (10 ng/mL)", values: [9.95, 10.05, 9.98, 10.02, 9.99] }, { level: "High (20 ng/mL)", values: [19.9, 20.1, 20.0, 19.95, 20.05] }]);
+  const [result, setResult] = useState(null);
+  const crit = { rsdMax: 15 };
+  const run = () => { const r = calcPrecision(groups); setResult(r); onResult(r); addAudit({ action: "CALCULATE", entity: "Precision", record: "PRE-" + uid(), field: "result", newValue: `n=${groups.length} levels` }); };
+  return (
+    <div>
+      <h2 style={{ margin: "0 0 4px", fontSize: 20 }}>🎯 Precision</h2>
+      <div style={{ color: C.muted, fontSize: 12, marginBottom: 20 }}>Repeatability · %RSD · ICH Q2(R2)</div>
+      <div style={card()}>
+        {groups.map((g, gi) => (<div key={gi} style={{ marginBottom: 12 }}><div style={{ fontSize: 12, color: C.muted, marginBottom: 6 }}>{g.level}</div><div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>{g.values.map((v, vi) => (<input key={vi} type="number" value={v} onChange={e => setGroups(p => p.map((x, i) => i === gi ? { ...x, values: x.values.map((val, j) => j === vi ? +e.target.value : val) } : x))} style={{ width: 75, background: C.bg, border: `1px solid ${C.border}`, borderRadius: 4, padding: "4px 6px", color: C.text, fontSize: 12 }} />))}</div></div>))}
+        <button style={btn()} onClick={run}>▶ Calculate</button>
+      </div>
+      {result && (<div style={card()}><div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}><div style={{ fontSize: 14, fontWeight: 600 }}>Precision Results</div><span style={badge(result.every(r => r.rsd <= crit.rsdMax) ? C.green : C.red)}>{result.every(r => r.rsd <= crit.rsdMax) ? "✅ PASS" : "❌ FAIL"}</span></div><table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}><thead><tr style={{ background: C.bg }}>{["Level", "n", "Mean", "SD", "%RSD", "Status"].map(h => <th key={h} style={{ padding: "6px 8px", textAlign: "left", color: C.muted, borderBottom: `1px solid ${C.border}` }}>{h}</th>)}</tr></thead><tbody>{result.map((r, i) => (<tr key={i} style={{ borderBottom: `1px solid ${C.border}22` }}><td style={{ padding: "5px 8px" }}>{r.level}</td><td style={{ padding: "5px 8px" }}>{r.n}</td><td style={{ padding: "5px 8px" }}>{r.mean}</td><td style={{ padding: "5px 8px" }}>{r.sd}</td><td style={{ padding: "5px 8px", color: r.rsd <= crit.rsdMax ? C.green : C.red, fontWeight: 600 }}>{r.rsd}%</td><td style={{ padding: "5px 8px" }}><span style={badge(r.rsd <= crit.rsdMax ? C.green : C.red)}>{r.rsd <= crit.rsdMax ? "PASS" : "FAIL"}</span></td></tr>))}</tbody></table></div>)}
+    </div>
+  );
+}
+
+// ─── Accuracy ──────────────────────────────────────────────────────────────────
+function AccuracyMod({ user, addAudit, onResult }) {
+  const [groups, setGroups] = useState([{ level: "Low", nominal: 1, measured: [0.99, 1.02, 0.98, 1.01, 1.00] }, { level: "Mid", nominal: 10, measured: [9.95, 10.05, 9.98, 10.02, 9.99] }, { level: "High", nominal: 20, measured: [19.9, 20.1, 20.0, 19.95, 20.05] }]);
+  const [result, setResult] = useState(null);
+  const crit = { recMin: 85, recMax: 115 };
+  const run = () => { const r = calcAccuracy(groups); setResult(r); onResult(r); addAudit({ action: "CALCULATE", entity: "Accuracy", record: "ACC-" + uid(), field: "result", newValue: `n=${groups.length} levels` }); };
+  return (
+    <div>
+      <h2 style={{ margin: "0 0 4px", fontSize: 20 }}>✅ Accuracy & Recovery</h2>
+      <div style={{ color: C.muted, fontSize: 12, marginBottom: 20 }}>% Recovery · 85–115% · ICH Q2(R2)</div>
+      <div style={card()}>
+        {groups.map((g, gi) => (<div key={gi} style={{ marginBottom: 12 }}><div style={{ fontSize: 12, color: C.muted, marginBottom: 6 }}>{g.level} — Nominal: {g.nominal} ng/mL</div><div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>{g.measured.map((v, vi) => (<input key={vi} type="number" value={v} onChange={e => setGroups(p => p.map((x, i) => i === gi ? { ...x, measured: x.measured.map((val, j) => j === vi ? +e.target.value : val) } : x))} style={{ width: 75, background: C.bg, border: `1px solid ${C.border}`, borderRadius: 4, padding: "4px 6px", color: C.text, fontSize: 12 }} />))}</div></div>))}
+        <button style={btn()} onClick={run}>▶ Calculate</button>
+      </div>
+      {result && (<div style={card()}><div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}><div style={{ fontSize: 14, fontWeight: 600 }}>Accuracy Results</div><span style={badge(result.every(r => r.meanRecovery >= crit.recMin && r.meanRecovery <= crit.recMax) ? C.green : C.red)}>{result.every(r => r.meanRecovery >= crit.recMin && r.meanRecovery <= crit.recMax) ? "✅ PASS" : "❌ FAIL"}</span></div><table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}><thead><tr style={{ background: C.bg }}>{["Level", "Nominal", "Recovery%", "%RSD", "Status"].map(h => <th key={h} style={{ padding: "6px 8px", textAlign: "left", color: C.muted, borderBottom: `1px solid ${C.border}` }}>{h}</th>)}</tr></thead><tbody>{result.map((r, i) => { const pass = r.meanRecovery >= crit.recMin && r.meanRecovery <= crit.recMax; return (<tr key={i} style={{ borderBottom: `1px solid ${C.border}22` }}><td style={{ padding: "5px 8px" }}>{r.level}</td><td style={{ padding: "5px 8px" }}>{r.nominal}</td><td style={{ padding: "5px 8px", color: pass ? C.green : C.red, fontWeight: 600 }}>{r.meanRecovery}%</td><td style={{ padding: "5px 8px" }}>{r.rsd}%</td><td style={{ padding: "5px 8px" }}><span style={badge(pass ? C.green : C.red)}>{pass ? "PASS" : "FAIL"}</span></td></tr>); })}</tbody></table></div>)}
+    </div>
+  );
+}
+
+// ─── LOD/LOQ ───────────────────────────────────────────────────────────────────
+function LODLOQMod({ user, addAudit, onResult }) {
+  const [slope, setSlope] = useState(1198.5);
+  const [sdBlank, setSD] = useState(8.2);
+  const [result, setResult] = useState(null);
+  const run = () => { const r = calcLOD_LOQ(slope, sdBlank); setResult(r); onResult(r); addAudit({ action: "CALCULATE", entity: "LOD/LOQ", record: "LOD-" + uid(), field: "result", newValue: `LOD=${r.lod},LOQ=${r.loq}` }); };
+  return (
+    <div>
+      <h2 style={{ margin: "0 0 4px", fontSize: 20 }}>🔬 LOD & LOQ</h2>
+      <div style={{ color: C.muted, fontSize: 12, marginBottom: 20 }}>Regression Method · LOD=3.3σ/S · LOQ=10σ/S</div>
+      <div style={card()}>
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+          {[["Slope (S)", slope, setSlope], ["SD of Blank (σ)", sdBlank, setSD]].map(([l, v, set]) => (<div key={l}><div style={{ fontSize: 11, color: C.muted, marginBottom: 4 }}>{l}</div><input type="number" value={v} onChange={e => set(+e.target.value)} style={{ ...inp }} /></div>))}
+        </div>
+        <button style={{ ...btn(), marginTop: 12 }} onClick={run}>▶ Calculate</button>
+      </div>
+      {result && (<div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>{[["LOD (3.3σ/S)", result.lod, C.yellow], ["LOQ (10σ/S)", result.loq, C.green]].map(([l, v, c]) => (<div key={l} style={{ ...card({ marginBottom: 0 }), textAlign: "center" }}><div style={{ fontSize: 12, color: C.muted, marginBottom: 6 }}>{l}</div><div style={{ fontSize: 28, fontWeight: 700, color: c }}>{v}</div><div style={{ fontSize: 11, color: C.muted, marginTop: 4 }}>ng/mL</div></div>))}</div>)}
+    </div>
+  );
+}
+
+// ─── System Suitability ────────────────────────────────────────────────────────
+function SSModule({ user, addAudit, onResult }) {
+  const [inj, setInj] = useState([{ id: 1, area: 125400, tf: 1.05, resolution: 2.8, plates: 8500 }, { id: 2, area: 125800, tf: 1.02, resolution: 2.9, plates: 8520 }, { id: 3, area: 125200, tf: 1.08, resolution: 2.7, plates: 8480 }, { id: 4, area: 125600, tf: 1.03, resolution: 2.8, plates: 8510 }, { id: 5, area: 125500, tf: 1.06, resolution: 2.8, plates: 8500 }, { id: 6, area: 125700, tf: 1.04, resolution: 2.9, plates: 8530 }]);
+  const [result, setResult] = useState(null);
+  const crit = { rsdMax: 2, tfMin: 0.8, tfMax: 2.0 };
+  const run = () => { const r = calcSS(inj); const acc = checkAcc("SS", r, crit); setResult({ ...r, acceptance: acc }); onResult(r); addAudit({ action: "CALCULATE", entity: "System Suitability", record: "SS-" + uid(), field: "result", newValue: `%RSD=${r.rsd}, TF=${r.meanTF}` }); };
+  return (
+    <div>
+      <h2 style={{ margin: "0 0 4px", fontSize: 20 }}>⚗️ System Suitability</h2>
+      <div style={{ color: C.muted, fontSize: 12, marginBottom: 20 }}>%RSD · Tailing Factor · Resolution · Theoretical Plates · ICH Q2(R2)</div>
+      <div style={card()}>
+        <div style={{ overflowX: "auto" }}>
+          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+            <thead><tr style={{ background: C.bg }}>{["Inj #", "Peak Area", "Tailing Factor", "Resolution", "Plates", ""].map(h => (<th key={h} style={{ padding: "6px 10px", textAlign: "left", color: C.muted, fontWeight: 600, borderBottom: `1px solid ${C.border}` }}>{h}</th>))}</tr></thead>
+            <tbody>{inj.map((row, i) => (<tr key={row.id} style={{ borderBottom: `1px solid ${C.border}22` }}>
+              <td style={{ padding: "5px 10px", color: C.muted }}>{row.id}</td>
+              {["area", "tf", "resolution", "plates"].map(k => (<td key={k} style={{ padding: "5px 10px" }}><input type="number" value={row[k]} onChange={e => setInj(prev => prev.map((x, j) => j === i ? { ...x, [k]: +e.target.value } : x))} style={{ width: 80, background: C.bg, border: `1px solid ${C.border}`, borderRadius: 4, padding: "3px 6px", color: C.text, fontSize: 12 }} /></td>))}
+              <td style={{ padding: "5px 10px" }}><button style={btn(C.red, true)} onClick={() => setInj(p => p.filter((_, j) => j !== i))}>✕</button></td>
+            </tr>))}</tbody>
+          </table>
+        </div>
+        <div style={{ marginTop: 12, display: "flex", gap: 8 }}>
+          <button style={btn(C.border, true)} onClick={() => setInj(p => [...p, { id: p.length + 1, area: 125500, tf: 1.05, resolution: 2.8, plates: 8500 }])}>+ Add</button>
+          <button style={{ ...btn(), marginLeft: "auto" }} onClick={run}>▶ Run System Suitability</button>
+        </div>
+      </div>
+      {result && (<div style={card()}><div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}><div style={{ fontSize: 14, fontWeight: 600 }}>System Suitability Results</div><span style={badge(result.acceptance.pass ? C.green : C.red)}>{result.acceptance.pass ? "✅ PASS" : "❌ FAIL"}</span></div><div style={{ display: "grid", gridTemplateColumns: "repeat(3,1fr)", gap: 10 }}>{[["%RSD (Area)", result.rsd + "%", "≤ 2%", result.rsd <= crit.rsdMax], ["Mean Peak Area", result.mean, "—", true], ["SD", result.sd, "—", true], ["Tailing Factor", result.meanTF, "0.8–2.0", result.meanTF >= crit.tfMin && result.meanTF <= crit.tfMax], ["Resolution", result.resolution, "—", true], ["Theoretical Plates", result.plates, "—", true]].map(([l, v, cr, pass]) => (<div key={l} style={{ background: C.bg, borderRadius: 6, padding: "10px 12px" }}><div style={{ fontSize: 10, color: C.muted, marginBottom: 2 }}>{l}</div><div style={{ fontWeight: 700, color: cr !== "—" ? (pass ? C.green : C.red) : C.text }}>{v}</div>{cr !== "—" && <div style={{ fontSize: 10, color: C.muted, marginTop: 2 }}>Criteria: {cr}</div>}</div>))}</div></div>)}
+    </div>
+  );
+}
+
+// ─── Stability ─────────────────────────────────────────────────────────────────
+function StabilityMod({ user, addAudit, onResult }) {
+  const [nominal, setNominal] = useState(10);
+  const [timepoints, setTimepoints] = useState([{ id: 1, timepoint: "T0 (Fresh)", condition: "Bench-top (RT)", values: [9.98, 10.02, 10.01] }, { id: 2, timepoint: "T4h", condition: "Bench-top (RT)", values: [9.95, 9.97, 10.03] }, { id: 3, timepoint: "T24h", condition: "Refrigerated (4°C)", values: [9.90, 9.92, 9.95] }, { id: 4, timepoint: "3 Freeze-Thaw", condition: "−20°C cycle", values: [9.85, 9.88, 9.91] }, { id: 5, timepoint: "14 days", condition: "Frozen (−20°C)", values: [9.82, 9.86, 9.89] }]);
+  const [result, setResult] = useState(null);
+  const crit = { biasMax: 15, rsdMax: 15 };
+  const run = () => { const r = calcStability(timepoints, nominal); const acc = checkAcc("STABILITY", r, crit); setResult({ results: r, acceptance: acc }); onResult(r); addAudit({ action: "CALCULATE", entity: "Stability", record: "STB-" + uid(), field: "result", newValue: `n=${timepoints.length} timepoints, nominal=${nominal}` }); };
+  const updateTP = (i, field, val) => setTimepoints(p => p.map((x, j) => j === i ? { ...x, [field]: val } : x));
+  const updateVal = (ti, vi, val) => setTimepoints(p => p.map((tp, i) => i === ti ? { ...tp, values: tp.values.map((v, j) => j === vi ? +val : v) } : tp));
+  return (
+    <div>
+      <h2 style={{ margin: "0 0 4px", fontSize: 20 }}>🧊 Stability</h2>
+      <div style={{ color: C.muted, fontSize: 12, marginBottom: 20 }}>Bench-top · Freeze-Thaw · Long-term · %Bias · ICH Q2(R2)</div>
+      <div style={card()}>
+        <div style={{ display: "flex", gap: 12, alignItems: "flex-end", marginBottom: 16 }}>
+          <div style={{ flex: "0 0 160px" }}><div style={{ fontSize: 11, color: C.muted, marginBottom: 4 }}>NOMINAL CONCENTRATION (ng/mL)</div><input type="number" value={nominal} onChange={e => setNominal(+e.target.value)} style={{ ...inp }} /></div>
+          <div style={{ fontSize: 12, color: C.muted }}>Acceptance: %Bias ≤ ±{crit.biasMax}%, %RSD ≤ {crit.rsdMax}%</div>
+        </div>
+        {timepoints.map((tp, ti) => (<div key={tp.id} style={{ ...card({ marginBottom: 10, padding: "12px 14px" }), border: `1px solid ${C.border}55` }}>
+          <div style={{ display: "flex", gap: 8, marginBottom: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <input value={tp.timepoint} onChange={e => updateTP(ti, "timepoint", e.target.value)} style={{ ...inp, width: 140, flex: "0 0 140px" }} placeholder="Timepoint" />
+            <input value={tp.condition} onChange={e => updateTP(ti, "condition", e.target.value)} style={{ ...inp, width: 180, flex: "0 0 180px" }} placeholder="Condition" />
+            <button style={btn(C.red, true)} onClick={() => setTimepoints(p => p.filter((_, j) => j !== ti))}>✕ Remove</button>
+          </div>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            <span style={{ fontSize: 11, color: C.muted, marginRight: 4 }}>Values:</span>
+            {tp.values.map((v, vi) => (<input key={vi} type="number" value={v} onChange={e => updateVal(ti, vi, e.target.value)} style={{ width: 72, background: C.bg, border: `1px solid ${C.border}`, borderRadius: 4, padding: "3px 6px", color: C.text, fontSize: 12 }} />))}
+            <button style={btn(C.border, true)} onClick={() => setTimepoints(p => p.map((x, i) => i === ti ? { ...x, values: [...x.values, nominal] } : x))}>+</button>
+            {tp.values.length > 1 && <button style={btn(C.red, true)} onClick={() => setTimepoints(p => p.map((x, i) => i === ti ? { ...x, values: x.values.slice(0, -1) } : x))}>−</button>}
+          </div>
+        </div>))}
+        <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+          <button style={btn(C.border, true)} onClick={() => setTimepoints(p => [...p, { id: Date.now(), timepoint: "New TP", condition: "Condition", values: [nominal, nominal, nominal] }])}>+ Add Timepoint</button>
+          <button style={{ ...btn(), marginLeft: "auto" }} onClick={run}>▶ Run Stability</button>
+        </div>
+      </div>
+      {result && (<div style={card()}><div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}><div style={{ fontSize: 14, fontWeight: 600 }}>Stability Results</div><span style={badge(result.acceptance.pass ? C.green : C.red)}>{result.acceptance.pass ? "✅ PASS" : "❌ FAIL"}</span></div><table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}><thead><tr style={{ background: C.bg }}>{["Timepoint", "Condition", "n", "Mean", "%RSD", "Recovery%", "%Bias", "Status"].map(h => (<th key={h} style={{ padding: "6px 8px", textAlign: "left", color: C.muted, borderBottom: `1px solid ${C.border}` }}>{h}</th>))}</tr></thead><tbody>{result.results.map((r, i) => { const bPass = Math.abs(r.bias) <= crit.biasMax; const rPass = r.rsd <= crit.rsdMax; const pass = bPass && rPass; return (<tr key={i} style={{ borderBottom: `1px solid ${C.border}22` }}><td style={{ padding: "5px 8px", fontWeight: 600 }}>{r.timepoint}</td><td style={{ padding: "5px 8px", color: C.muted }}>{r.condition}</td><td style={{ padding: "5px 8px" }}>{r.n}</td><td style={{ padding: "5px 8px", fontFamily: "monospace" }}>{r.mean}</td><td style={{ padding: "5px 8px", color: rPass ? C.green : C.red, fontWeight: 600 }}>{r.rsd}%</td><td style={{ padding: "5px 8px" }}>{r.recovery}%</td><td style={{ padding: "5px 8px", color: bPass ? C.green : C.red, fontWeight: 600 }}>{r.bias}%</td><td style={{ padding: "5px 8px" }}><span style={badge(pass ? C.green : C.red)}>{pass ? "PASS" : "FAIL"}</span></td></tr>); })}</tbody></table></div>)}
+    </div>
+  );
+}
+
+// ─── Audit Viewer ──────────────────────────────────────────────────────────────
+function AuditViewer({ auditLog }) {
+  const [filter, setFilter] = useState("");
+  const filtered = auditLog.filter(e => !filter || e.action?.includes(filter.toUpperCase()) || e.entity?.includes(filter) || e.user?.includes(filter));
+  const ac = a => ({ APPROVE: C.green, CREATE: C.accent, CALCULATE: C.purple, UPDATE: C.yellow, IMPORT: C.teal }[a] || C.muted);
+  return (
+    <div>
+      <h2 style={{ margin: "0 0 4px", fontSize: 20 }}>🔒 Audit Trail</h2>
+      <div style={{ color: C.muted, fontSize: 12, marginBottom: 16 }}>Insert-only · Tamper-proof · 21 CFR Part 11</div>
+      <div style={{ display: "flex", gap: 10, marginBottom: 14 }}>
+        <input value={filter} onChange={e => setFilter(e.target.value)} placeholder="Filter by action, entity, user..." style={{ ...inp, flex: 1 }} />
+        <div style={{ ...badge(C.muted), display: "flex", alignItems: "center" }}>{auditLog.length} events</div>
+      </div>
+      {filtered.length === 0 && <div style={{ color: C.muted, textAlign: "center", marginTop: 40 }}>No audit events yet.</div>}
+      {filtered.map(e => (<div key={e.id} style={{ ...card({ marginBottom: 8, padding: "10px 14px" }), display: "flex", gap: 10, alignItems: "flex-start" }}>
+        <span style={{ ...badge(ac(e.action)), flexShrink: 0, marginTop: 2 }}>{e.action}</span>
+        <div style={{ flex: 1 }}><div style={{ fontSize: 13 }}><b>{e.entity}</b> — {e.record}</div>{e.field && <div style={{ fontSize: 11, color: C.muted, marginTop: 1 }}>Field: {e.field} → {e.newValue}</div>}{e.reason && <div style={{ fontSize: 11, color: C.yellow, marginTop: 1 }}>Reason: {e.reason}</div>}</div>
+        <div style={{ textAlign: "right", flexShrink: 0 }}><div style={{ fontSize: 12 }}>{e.user}</div><div style={{ fontSize: 10, color: C.muted, fontFamily: "monospace", marginTop: 2 }}>{e.timestamp}</div></div>
+      </div>))}
+    </div>
+  );
+}
+
+// ─── Admin Panel ────────────────────────────────────────────────────────────────
+function AdminPanel({ usersDb, setUsersDb, addAudit, currentUser }) {
+  const [form, setForm] = useState({ show: false, username: "", name: "", role: "ANALYST", pass: "", err: "" });
+  const [editPw, setEditPw] = useState({ show: false, uid: "", newPass: "", err: "" });
+  const roleColors = { ANALYST: C.accent, REVIEWER: C.purple, QA: C.green, ADMIN: C.orange };
+  const users = Object.entries(usersDb);
+  const createUser = () => { if (!form.username || !form.name || !form.pass) { setForm(f => ({ ...f, err: "All fields required." })); return; } if (usersDb[form.username]) { setForm(f => ({ ...f, err: "Username already exists." })); return; } const newUser = { id: "u" + uid(), name: form.name, role: form.role, pass: form.pass, active: true, created: now() }; setUsersDb(prev => ({ ...prev, [form.username]: newUser })); addAudit({ action: "CREATE", entity: "User", record: form.username, field: "role", newValue: form.role }); setForm({ show: false, username: "", name: "", role: "ANALYST", pass: "", err: "" }); };
+  const toggleActive = (uname) => { if (uname === Object.keys(usersDb).find(k => usersDb[k].id === currentUser.id)) return; setUsersDb(prev => ({ ...prev, [uname]: { ...prev[uname], active: !prev[uname].active } })); addAudit({ action: "UPDATE", entity: "User", record: uname, field: "active", newValue: String(!usersDb[uname].active) }); };
+  const changeRole = (uname, role) => { setUsersDb(prev => ({ ...prev, [uname]: { ...prev[uname], role } })); addAudit({ action: "UPDATE", entity: "User", record: uname, field: "role", newValue: role }); };
+  const resetPw = () => { if (!editPw.newPass || editPw.newPass.length < 6) { setEditPw(p => ({ ...p, err: "Min 6 characters" })); return; } setUsersDb(prev => ({ ...prev, [editPw.uid]: { ...prev[editPw.uid], pass: editPw.newPass } })); addAudit({ action: "UPDATE", entity: "User", record: editPw.uid, field: "password", newValue: "[RESET]" }); setEditPw({ show: false, uid: "", newPass: "", err: "" }); };
+  return (
+    <div>
+      <h2 style={{ margin: "0 0 4px", fontSize: 20 }}>👤 User Management</h2>
+      <div style={{ color: C.muted, fontSize: 12, marginBottom: 20 }}>21 CFR Part 11 · Role-Based Access Control · Audit Trail</div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(4,1fr)", gap: 10, marginBottom: 16 }}>
+        {[["Total Users", users.length, C.accent], ["Active", users.filter(([, u]) => u.active).length, C.green], ["Inactive", users.filter(([, u]) => !u.active).length, C.red], ["Roles", new Set(users.map(([, u]) => u.role)).size, C.purple]].map(([l, v, c]) => (<div key={l} style={{ ...card({ marginBottom: 0, padding: "12px 14px" }), textAlign: "center" }}><div style={{ fontSize: 22, fontWeight: 700, color: c }}>{v}</div><div style={{ fontSize: 10, color: C.muted, marginTop: 2 }}>{l}</div></div>))}
+      </div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}><div style={{ fontSize: 14, fontWeight: 600 }}>System Users</div><button style={btn(C.green, true)} onClick={() => setForm(f => ({ ...f, show: true }))}>+ Add User</button></div>
+      {form.show && (<div style={{ ...card(), borderColor: C.green + "44" }}><div style={{ fontSize: 13, fontWeight: 600, marginBottom: 12 }}>New User Account</div><div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>{[["Username (login key)", "username", "text"], ["Full Name", "name", "text"], ["Password", "pass", "password"]].map(([l, k, t]) => (<div key={k}><div style={{ fontSize: 11, color: C.muted, marginBottom: 4 }}>{l}</div><input type={t} value={form[k]} onChange={e => setForm(f => ({ ...f, [k]: e.target.value, err: "" }))} style={{ ...inp }} /></div>))}<div><div style={{ fontSize: 11, color: C.muted, marginBottom: 4 }}>ROLE</div><select value={form.role} onChange={e => setForm(f => ({ ...f, role: e.target.value }))} style={{ ...inp }}>{["ANALYST", "REVIEWER", "QA", "ADMIN"].map(r => <option key={r} value={r}>{r}</option>)}</select></div></div>{form.err && <div style={{ color: C.red, fontSize: 12, marginTop: 8 }}>{form.err}</div>}<div style={{ display: "flex", gap: 8, marginTop: 12 }}><button style={btn(C.green)} onClick={createUser}>Create User</button><button style={btn(C.muted)} onClick={() => setForm({ show: false, username: "", name: "", role: "ANALYST", pass: "", err: "" })}>Cancel</button></div></div>)}
+      {users.map(([uname, u]) => { const isSelf = u.id === currentUser.id; return (<div key={uname} style={{ ...card({ marginBottom: 8, padding: "12px 16px" }), display: "flex", gap: 12, alignItems: "center", opacity: u.active ? 1 : 0.55 }}><div style={{ width: 36, height: 36, borderRadius: "50%", background: roleColors[u.role] + "33", border: `2px solid ${roleColors[u.role]}`, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 14, color: roleColors[u.role], fontWeight: 700, flexShrink: 0 }}>{u.name.charAt(0)}</div><div style={{ flex: 1 }}><div style={{ display: "flex", alignItems: "center", gap: 8 }}><span style={{ fontWeight: 600, fontSize: 13 }}>{u.name}</span>{isSelf && <span style={{ ...badge(C.accent), fontSize: 10 }}>YOU</span>}{!u.active && <span style={{ ...badge(C.red), fontSize: 10 }}>INACTIVE</span>}</div><div style={{ fontSize: 11, color: C.muted, marginTop: 1 }}>@{uname} · Created: {u.created?.substring?.(0, 10) || "—"}</div></div><div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}><select value={u.role} onChange={e => changeRole(uname, e.target.value)} disabled={isSelf} style={{ background: C.bg, border: `1px solid ${C.border}`, borderRadius: 4, padding: "3px 8px", color: roleColors[u.role], fontSize: 11, fontWeight: 700, cursor: isSelf ? "not-allowed" : "pointer" }}>{["ANALYST", "REVIEWER", "QA", "ADMIN"].map(r => <option key={r} value={r}>{r}</option>)}</select><button style={btn(C.yellow, true)} onClick={() => setEditPw({ show: true, uid: uname, newPass: "", err: "" })}>🔑 Reset PW</button><button style={btn(u.active ? C.red : C.green, true)} disabled={isSelf} onClick={() => toggleActive(uname)}>{u.active ? "🚫 Deactivate" : "✅ Activate"}</button></div></div>); })}
+    </div>
+  );
+}
+
+// ─── Report Generator ──────────────────────────────────────────────────────────
+function ReportGenerator({ store, user, addAudit, setSigModal, usersDb }) {
+  const [generated, setGen] = useState(null);
+  const [view, setView] = useState("preview");
+  const generate = () => {
+    const rpt = { id: "RPT-" + uid(), generatedAt: now(), generatedBy: user.name, linearity: store.linearity, precision: store.precision, accuracy: store.accuracy, lodloq: store.lodloq, ss: store.ss, stability: store.stability, signatures: [], locked: false };
+    rpt.hash = simHash(rpt); setGen(rpt);
+    addAudit({ action: "CREATE", entity: "Report", record: rpt.id, field: "status", newValue: "DRAFT" });
+  };
+  const hasData = store.linearity || store.precision || store.accuracy || store.lodloq || store.ss || store.stability;
+  return (
+    <div>
+      <h2 style={{ margin: "0 0 4px", fontSize: 20 }}>📄 Validation Report</h2>
+      <div style={{ color: C.muted, fontSize: 12, marginBottom: 20 }}>Auto-generated · Traceable · GLP compliant</div>
+      {!hasData && <div style={{ ...card(), textAlign: "center", color: C.muted, padding: 40 }}>No validation data yet. Run calculations in any module first.</div>}
+      {hasData && !generated && (<div style={card()}>
+        <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 10 }}>Available Data for Report</div>
+        {[["📈 Linearity", store.linearity], ["🎯 Precision", store.precision], ["✅ Accuracy", store.accuracy], ["🔬 LOD/LOQ", store.lodloq], ["⚗️ System Suitability", store.ss], ["🧊 Stability", store.stability]].map(([l, d]) => (<div key={l} style={{ display: "flex", alignItems: "center", gap: 10, padding: "6px 0", borderBottom: `1px solid ${C.border}22` }}><span style={{ fontSize: 13 }}>{l}</span><span style={{ ...badge(d ? C.green : C.muted), marginLeft: "auto" }}>{d ? "Ready" : "Not run"}</span></div>))}
+        <button style={{ ...btn(C.green), marginTop: 16 }} onClick={generate}>📄 Generate Report</button>
+      </div>)}
+      {generated && (
+        <>
+          <div style={{ display: "flex", gap: 8, marginBottom: 16, alignItems: "center", flexWrap: "wrap" }}>
+            {[["preview", "Preview"], ["json", "JSON"]].map(([k, l]) => (<button key={k} style={tabBtn(view === k)} onClick={() => setView(k)}>{l}</button>))}
+            {(user.role === "REVIEWER" || user.role === "QA") && !generated.locked && (<button style={btn(C.purple, true)} onClick={() => setSigModal({ entity: "Validation Report", record: generated.id, usersDb, onSign: (meaning, reason) => { setGen(g => ({ ...g, signatures: [...g.signatures, { user: user.name, role: user.role, meaning, reason, timestamp: now() }] })); } })}>✍️ Sign</button>)}
+            {user.role === "QA" && !generated.locked && generated.signatures.length > 0 && (<button style={btn(C.green, true)} onClick={() => { setGen(g => ({ ...g, locked: true, lockedAt: now(), lockedBy: user.name })); addAudit({ action: "APPROVE", entity: "Report", record: generated.id, field: "status", newValue: "LOCKED" }); }}>🔒 Lock</button>)}
+          </div>
+          {generated.locked && <div style={{ ...card({ marginBottom: 12, padding: "10px 16px" }), borderColor: C.green, background: C.green + "11" }}>🔒 Report LOCKED & APPROVED — {generated.lockedAt} by {generated.lockedBy}</div>}
+          {view === "preview" && (<div style={card()}>
+            <div style={{ borderBottom: `1px solid ${C.border}`, paddingBottom: 14, marginBottom: 14 }}><div style={{ fontSize: 16, fontWeight: 700 }}>🧪 GLP Validation Report</div><div style={{ fontSize: 12, color: C.muted, marginTop: 4 }}>ID: <b style={{ color: C.text }}>{generated.id}</b> · {generated.generatedAt} · By: {generated.generatedBy}</div><div style={{ fontSize: 11, color: C.muted, marginTop: 2, fontFamily: "monospace" }}>Hash: {generated.hash}</div></div>
+            <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 10 }}>Overall Summary</div>
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, marginBottom: 16 }}>
+              <thead><tr style={{ background: C.bg }}>{["Parameter", "Result", "Criteria", "Status"].map(h => (<th key={h} style={{ padding: "6px 10px", textAlign: "left", color: C.muted, fontWeight: 600, borderBottom: `1px solid ${C.border}` }}>{h}</th>))}</tr></thead>
+              <tbody>
+                {generated.linearity && <tr style={{ borderBottom: `1px solid ${C.border}22` }}><td style={{ padding: "6px 10px" }}>Linearity (R²)</td><td style={{ padding: "6px 10px", fontFamily: "monospace" }}>{generated.linearity.r2}</td><td style={{ padding: "6px 10px" }}>≥ 0.999</td><td style={{ padding: "6px 10px" }}><span style={badge(generated.linearity.r2 >= 0.999 ? C.green : C.red)}>{generated.linearity.r2 >= 0.999 ? "PASS" : "FAIL"}</span></td></tr>}
+                {generated.precision && generated.precision.map((r, i) => (<tr key={i} style={{ borderBottom: `1px solid ${C.border}22` }}><td style={{ padding: "6px 10px" }}>Precision — {r.level}</td><td style={{ padding: "6px 10px", fontFamily: "monospace" }}>{r.rsd}%</td><td style={{ padding: "6px 10px" }}>≤ 15%</td><td style={{ padding: "6px 10px" }}><span style={badge(r.rsd <= 15 ? C.green : C.red)}>{r.rsd <= 15 ? "PASS" : "FAIL"}</span></td></tr>))}
+                {generated.accuracy && generated.accuracy.map((r, i) => (<tr key={i} style={{ borderBottom: `1px solid ${C.border}22` }}><td style={{ padding: "6px 10px" }}>Accuracy — {r.level}</td><td style={{ padding: "6px 10px", fontFamily: "monospace" }}>{r.meanRecovery}%</td><td style={{ padding: "6px 10px" }}>85–115%</td><td style={{ padding: "6px 10px" }}><span style={badge(r.meanRecovery >= 85 && r.meanRecovery <= 115 ? C.green : C.red)}>{r.meanRecovery >= 85 && r.meanRecovery <= 115 ? "PASS" : "FAIL"}</span></td></tr>))}
+                {generated.lodloq && <><tr style={{ borderBottom: `1px solid ${C.border}22` }}><td style={{ padding: "6px 10px" }}>LOD</td><td style={{ padding: "6px 10px", fontFamily: "monospace" }}>{generated.lodloq.lod} ng/mL</td><td style={{ padding: "6px 10px" }}>—</td><td style={{ padding: "6px 10px" }}><span style={badge(C.accent)}>CALCULATED</span></td></tr><tr style={{ borderBottom: `1px solid ${C.border}22` }}><td style={{ padding: "6px 10px" }}>LOQ</td><td style={{ padding: "6px 10px", fontFamily: "monospace" }}>{generated.lodloq.loq} ng/mL</td><td style={{ padding: "6px 10px" }}>—</td><td style={{ padding: "6px 10px" }}><span style={badge(C.accent)}>CALCULATED</span></td></tr></>}
+                {generated.ss && <tr style={{ borderBottom: `1px solid ${C.border}22` }}><td style={{ padding: "6px 10px" }}>Sys. Suitability %RSD</td><td style={{ padding: "6px 10px", fontFamily: "monospace" }}>{generated.ss.rsd}%</td><td style={{ padding: "6px 10px" }}>≤ 2%</td><td style={{ padding: "6px 10px" }}><span style={badge(generated.ss.rsd <= 2 ? C.green : C.red)}>{generated.ss.rsd <= 2 ? "PASS" : "FAIL"}</span></td></tr>}
+                {generated.stability && generated.stability.map((r, i) => (<tr key={i} style={{ borderBottom: `1px solid ${C.border}22` }}><td style={{ padding: "6px 10px" }}>Stability — {r.timepoint}</td><td style={{ padding: "6px 10px", fontFamily: "monospace" }}>{r.bias}% bias</td><td style={{ padding: "6px 10px" }}>≤ ±15%</td><td style={{ padding: "6px 10px" }}><span style={badge(Math.abs(r.bias) <= 15 ? C.green : C.red)}>{Math.abs(r.bias) <= 15 ? "PASS" : "FAIL"}</span></td></tr>))}
+              </tbody>
+            </table>
+            <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 8 }}>Electronic Signature Chain</div>
+            {generated.signatures.length === 0 ? <div style={{ color: C.muted, fontSize: 12 }}>No signatures yet.</div> : generated.signatures.map((s, i) => (<div key={i} style={{ background: C.bg, borderRadius: 6, padding: "8px 12px", marginBottom: 6, fontSize: 12, display: "flex", gap: 10, alignItems: "center" }}><span>✍️</span><span><b>{s.user}</b> ({s.role})</span><span style={badge(C.green)}>{s.meaning}</span>{s.reason && <span style={{ color: C.muted }}>— {s.reason}</span>}<span style={{ marginLeft: "auto", color: C.muted, fontFamily: "monospace" }}>{s.timestamp}</span></div>))}
+          </div>)}
+          {view === "json" && (<div style={card()}><pre style={{ background: C.bg, borderRadius: 6, padding: 14, fontSize: 10, color: C.text, overflow: "auto", maxHeight: 500, fontFamily: "monospace" }}>{JSON.stringify(generated, null, 2)}</pre></div>)}
+        </>
+      )}
+    </div>
+  );
+}
+
+// ─── Main App ──────────────────────────────────────────────────────────────────
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [page, setPage] = useState("dashboard");
+  const [projects, setProjects] = useState([]);
+  const [auditLog, setAuditLog] = useState([]);
+  const [sigModal, setSigModal] = useState(null);
+  const [lf, setLF] = useState({ u: "", p: "", err: "" });
+  const [usersDb, setUsersDb] = useState(INITIAL_USERS);
+  const [store, setStore] = useState({ linearity: null, precision: null, accuracy: null, lodloq: null, ss: null, stability: null });
+
+  const addAudit = useCallback((entry) => {
+    setAuditLog(prev => [{ id: uid(), ...entry, user: user?.name || "System", timestamp: now() }, ...prev]);
+  }, [user]);
+
+  if (!user) return (
+    <div style={{ minHeight: "100vh", background: C.bg, display: "flex", alignItems: "center", justifyContent: "center", fontFamily: "system-ui,sans-serif" }}>
+      <div style={{ ...card({ marginBottom: 0 }), width: 340, boxShadow: "0 8px 40px #0008" }}>
+        <div style={{ textAlign: "center", marginBottom: 24 }}>
+          <div style={{ fontSize: 28 }}>🧪</div>
+          <div style={{ color: C.text, fontWeight: 700, fontSize: 18 }}>GLP Validation LIMS</div>
+          <div style={{ color: C.muted, fontSize: 12, marginTop: 2 }}>ICH Q2(R2) · 21 CFR Part 11 · v3.0</div>
+        </div>
+        {[["USERNAME", "u", "text"], ["PASSWORD", "p", "password"]].map(([label, key, type]) => (
+          <div key={key} style={{ marginBottom: 10 }}>
+            <div style={{ fontSize: 11, color: C.muted, marginBottom: 4 }}>{label}</div>
+            <input type={type} value={lf[key]} onChange={e => setLF(f => ({ ...f, [key]: e.target.value }))}
+              onKeyDown={e => { if (e.key === "Enter") { const u = usersDb[lf.u]; if (u && u.pass === lf.p && u.active) { setUser(u); setLF({ u: "", p: "", err: "" }); } else setLF(f => ({ ...f, err: usersDb[lf.u] && !usersDb[lf.u]?.active ? "Account inactive." : "Invalid credentials" })); } }}
+              placeholder={key === "u" ? "analyst1 / reviewer1 / qa1 / admin1" : ""}
+              style={{ ...inp }} />
+          </div>
+        ))}
+        {lf.err && <div style={{ color: C.red, fontSize: 12, marginBottom: 8 }}>{lf.err}</div>}
+        <button style={{ ...btn(), width: "100%" }} onClick={() => { const u = usersDb[lf.u]; if (u && u.pass === lf.p && u.active) { setUser(u); setLF({ u: "", p: "", err: "" }); } else setLF(f => ({ ...f, err: u && !u.active ? "Account inactive." : "Invalid credentials" })); }}>Sign In</button>
+        <div style={{ marginTop: 12, color: C.muted, fontSize: 11 }}>analyst1/analyst123 · reviewer1/review123 · qa1/qa123456 · admin1/admin123</div>
+      </div>
+    </div>
+  );
+
+  const NAV = [
+    ["dashboard", "📊", "Dashboard"],
+    ["projects", "📁", "Projects"],
+    ...(user.role !== "ADMIN" ? [
+      ["linearity", "📈", "Linearity"],
+      ["precision", "🎯", "Precision"],
+      ["accuracy", "✅", "Accuracy"],
+      ["lodloq", "🔬", "LOD / LOQ"],
+      ["ss", "⚗️", "System Suit."],
+      ["stability", "🧊", "Stability"],
+      ["nitroso", "☢️", "NitroQC"],
+      ["report", "📄", "Report"],
+    ] : []),
+    ["audit", "🔒", "Audit Trail"],
+    ...(user.role === "ADMIN" ? [["admin", "👤", "User Mgmt"]] : []),
+  ];
+
+  const nitroColor = C.teal;
+
+  return (
+    <div style={{ minHeight: "100vh", background: C.bg, fontFamily: "system-ui,sans-serif", color: C.text, display: "flex" }}>
+      <div style={{ width: 190, background: C.header, borderRight: `1px solid ${C.border}`, display: "flex", flexDirection: "column", flexShrink: 0 }}>
+        <div style={{ padding: "16px 14px 14px", borderBottom: `1px solid ${C.border}` }}>
+          <div style={{ fontSize: 15, fontWeight: 700 }}>🧪 GLP LIMS</div>
+          <div style={{ fontSize: 10, color: C.muted, marginTop: 1 }}>ICH Q2(R2) · Part 11 · v3.0</div>
+        </div>
+        <div style={{ padding: "10px 6px", flex: 1, overflowY: "auto" }}>
+          {NAV.map(([k, icon, label]) => (
+            <div key={k} onClick={() => setPage(k)}
+              style={{ padding: "7px 10px", borderRadius: 6, cursor: "pointer", fontSize: 12, marginBottom: 1, display: "flex", alignItems: "center", gap: 8, background: page === k ? (k === "nitroso" ? nitroColor + "22" : C.accent + "22") : "transparent", color: page === k ? (k === "nitroso" ? nitroColor : C.accent) : C.text, fontWeight: page === k ? 600 : 400, borderLeft: page === k && k === "nitroso" ? `3px solid ${nitroColor}` : page === k ? `3px solid ${C.accent}` : "3px solid transparent" }}>
+              <span>{icon}</span><span>{label}</span>
+            </div>
+          ))}
+        </div>
+        <div style={{ padding: "12px 14px", borderTop: `1px solid ${C.border}` }}>
+          <div style={{ fontSize: 12, color: C.text, fontWeight: 600 }}>{user.name}</div>
+          <div style={{ ...badge(user.role === "QA" ? C.green : user.role === "REVIEWER" ? C.purple : user.role === "ADMIN" ? C.orange : C.accent), marginTop: 4 }}>{user.role}</div>
+          <div onClick={() => setUser(null)} style={{ color: C.muted, fontSize: 11, cursor: "pointer", marginTop: 8 }}>Sign out →</div>
+        </div>
+      </div>
+
+      <div style={{ flex: 1, overflow: "auto", padding: 24 }}>
+        {page === "dashboard" && <Dashboard projects={projects} auditLog={auditLog} store={store} usersDb={usersDb} />}
+        {page === "projects" && <Projects projects={projects} setProjects={setProjects} user={user} addAudit={addAudit} setSigModal={setSigModal} usersDb={usersDb} />}
+        {page === "linearity" && <LinearityMod user={user} addAudit={addAudit} setSigModal={setSigModal} onResult={r => setStore(s => ({ ...s, linearity: r }))} usersDb={usersDb} />}
+        {page === "precision" && <PrecisionMod user={user} addAudit={addAudit} onResult={r => setStore(s => ({ ...s, precision: r }))} />}
+        {page === "accuracy" && <AccuracyMod user={user} addAudit={addAudit} onResult={r => setStore(s => ({ ...s, accuracy: r }))} />}
+        {page === "lodloq" && <LODLOQMod user={user} addAudit={addAudit} onResult={r => setStore(s => ({ ...s, lodloq: r }))} />}
+        {page === "ss" && <SSModule user={user} addAudit={addAudit} onResult={r => setStore(s => ({ ...s, ss: r }))} />}
+        {page === "stability" && <StabilityMod user={user} addAudit={addAudit} onResult={r => setStore(s => ({ ...s, stability: r }))} />}
+        {page === "nitroso" && <NitroQCModule user={user} addAudit={addAudit} />}
+        {page === "report" && <ReportGenerator store={store} user={user} addAudit={addAudit} setSigModal={setSigModal} usersDb={usersDb} />}
+        {page === "audit" && <AuditViewer auditLog={auditLog} />}
+        {page === "admin" && user.role === "ADMIN" && <AdminPanel usersDb={usersDb} setUsersDb={setUsersDb} addAudit={addAudit} currentUser={user} />}
+      </div>
+
+      {sigModal && <SigModal modal={sigModal} user={user} onClose={() => setSigModal(null)} onSign={(meaning, reason) => { sigModal.onSign(meaning, reason); addAudit({ action: "APPROVE", entity: sigModal.entity, record: sigModal.record, field: "SIGNATURE", newValue: meaning, reason }); setSigModal(null); }} />}
+    </div>
+  );
+}
